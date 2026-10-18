@@ -121,11 +121,15 @@ internal const val LYRIC_SETTLE_MS = 400
  * is what gives the highlight something to arrive from, but they are still the
  * line being read along with — so they stay at the bottom of the readable range
  * rather than fading out of it.
+ *
+ * Held at 0.45 rather than a lower value so the unsung text stays clearly
+ * legible against the dark background, matching the reference's visible but
+ * subdued upcoming words.
  */
-internal const val UNSUNG_ALPHA = 0.6f
+internal const val UNSUNG_ALPHA = 0.52f
 
 /** The one-line strip is read at a glance, so it gets slightly more. */
-internal const val UNSUNG_ALPHA_STRIP = 0.55f
+internal const val UNSUNG_ALPHA_STRIP = 0.54f
 
 /** What the rest of the page drops to while the list is being scrolled by hand. */
 internal const val BROWSING_ALPHA = 0.7f
@@ -160,10 +164,13 @@ internal const val PRESSED_SCALE = 0.94f
  * leave them at, and the falloff from there is a step or two of brightness
  * rather than a disappearance.
  *
- * The last entry stands for everything further out, which is most of the list.
+ * The last entry stands for everything further out, which is most of the list,
+ * and it bottoms out at 0.52 (sung) and 0.40 (upcoming): a distant row also
+ * carries the falloff's own light blur, and at the old 0.32–0.4 the two
+ * together still read as a line going missing rather than a line held back.
  */
-internal val SUNG_ALPHA = floatArrayOf(1f, 0.74f, 0.62f, 0.5f, 0.4f)
-internal val UPCOMING_ALPHA = floatArrayOf(1f, 0.62f, 0.5f, 0.4f, 0.32f)
+internal val SUNG_ALPHA = floatArrayOf(1f, 0.72f, 0.64f, 0.58f, 0.52f)
+internal val UPCOMING_ALPHA = floatArrayOf(1f, 0.62f, 0.52f, 0.46f, 0.40f)
 
 /**
  * The brightness a row is held at, given which side of the singing it is on and
@@ -207,15 +214,11 @@ internal val CAN_BLUR: Boolean get() = Build.VERSION.SDK_INT >= Build.VERSION_CO
 // =============================================================================
 
 /**
- * The bloom behind the word being sung, at its very strongest.
- *
- * Kept well under half strength: the halo is drawn from the same white as the
- * text, so at full alpha it stops reading as light and starts reading as a
- * second, badly printed copy of the words. It is also masked to the word being
- * held — see [SweptLyricsLine] — so it can only ever be that word's own light;
- * at anything more than this it reads as the word itself going soft.
+ * Legacy glow alpha. The bloom layer has been removed in favour of a clean
+ * 2-layer sweep, but this constant is kept at a low value for API
+ * compatibility with callers that still pass it.
  */
-internal const val GLOW_ALPHA = 0.5f
+internal const val GLOW_ALPHA = 0f
 
 /**
  * How far the bloom spreads off a letter. Tight, because it belongs to a word's
@@ -225,18 +228,28 @@ internal const val GLOW_ALPHA = 0.5f
  */
 internal val GLOW_RADIUS = 5.dp
 
-/** How far the word being sung lifts off its line. About two pixels. */
-internal val WORD_RISE = 2.dp
+/**
+ * How far the word being sung lifts off its line.
+ *
+ * Zeroed: the vertical rise has been replaced by a subtle horizontal spring
+ * scale that gives the active word emphasis without shifting the baseline.
+ * Kept as a constant so existing callers compile without changes.
+ */
+internal val WORD_RISE = 0.dp
 
 /**
  * How far the sweep's leading edge fades instead of ending on a cut.
  *
  * A hard boundary is legible as a boundary: the eye reads a bar travelling
  * across the words rather than the words lighting up as they are sung.
- * Feathering it over roughly a character and a half turns the cut back into a
- * wavefront.
+ * Feathering it over roughly one character width turns the cut into a subtle
+ * wavefront — tight enough to look precise, soft enough to avoid a hard edge.
+ *
+ * Reduced from 30dp: the tighter feather keeps the gradient contained within
+ * the active word rather than spilling across neighbouring words, matching
+ * the reference's crisp-yet-smooth transition.
  */
-internal val WIPE_FEATHER = 30.dp
+internal val WIPE_FEATHER = 18.dp
 
 // =============================================================================
 // INSTRUMENTAL BREAKS

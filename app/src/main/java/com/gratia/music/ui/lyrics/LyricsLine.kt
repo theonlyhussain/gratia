@@ -174,13 +174,18 @@ internal fun LyricsLine(
         modifier = Modifier
             .fillMaxWidth()
             .graphicsLayer {
-                // Anchored to the left edge so the words don't slide sideways
-                // under the highlight; scaling about the centre would fight the
-                // sweep.
+                // Scaled about the centre: the line is centred text, so the
+                // centre is the edge that must stay put across the handover —
+                // a left-anchored scale would slide every resting row a couple
+                // of pixels left of the one being sung, and the column of
+                // centred lines would look misaligned row to row. The sweep
+                // cannot be disturbed by this: it is measured in text
+                // coordinates inside the layer, and the whole layer scales as
+                // one.
                 this.alpha = alpha
                 this.scaleX = scale
                 this.scaleY = scale
-                this.transformOrigin = TransformOrigin(0f, 0.5f)
+                this.transformOrigin = TransformOrigin(0.5f, 0.5f)
             }
             .blur(blurRadius, BlurredEdgeTreatment.Unbounded)
             .clickable(
@@ -206,11 +211,18 @@ internal fun LyricsLine(
                 textAlign = textAlign
             )
         } else {
+            // Full width so [TextAlign] is measured against the row, not
+            // against the text's own widest line: a short line shrink-wrapped
+            // to its own width would sit at the left edge while a wrapped one
+            // centred inside a wider box, and rows of the same song would
+            // never line up. Wrapping is unchanged either way — the text is
+            // always laid out against the row's full width.
             Text(
                 text = line.text,
                 style = style,
                 color = Color.White,
-                textAlign = textAlign
+                textAlign = textAlign,
+                modifier = Modifier.fillMaxWidth()
             )
         }
 

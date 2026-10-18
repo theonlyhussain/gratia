@@ -189,31 +189,37 @@ fun SyncedLyricsView(
         // words sweep underneath. Keying on that row also means a second voice
         // joining the line already being sung changes nothing on screen, since
         // the page follows the oldest row of the group.
-        var parkedLyrics by remember { mutableStateOf<String?>(null) }
-        // Whether anything has been sung since that park. A run-in is only
-        // protected from being re-parked while it is still the same run-in: once
-        // lines have been sung, an empty group again means the song has gone
-        // back before its first line — a rewind, or the same track on repeat —
-        // and the page belongs at the top of the document again.
-        var sungSincePark by remember(lyrics) { mutableStateOf(false) }
+        //
+        // The parked row is derived from the same source of truth as the
+        // on-screen scroll — [activeGroup] from [activeLyricGroup] — so there
+        // is no second decision for which row to park at when playback starts
+        // or pauses. When nothing is being sung, [anchorIndex] is -1 and the
+        // page belongs at the run-in: the row the singing will start on. That
+        // is the intro for a new song, and for every new playback of the same
+        // lyrics text, including a pause-then-restart of a song that already
+        // reached its outro — we do not park at the last active row of the
+        // previous playing session.
         val anchorIndex = activeGroup.first
+        var parkedAtPausedPosition by remember(lyrics) { mutableStateOf(false) }
         LaunchedEffect(lyrics, anchorIndex, parsedLyrics.size, isBrowsing, reduceAnimation, anchorPx) {
             if (isBrowsing || parsedLyrics.isEmpty()) return@LaunchedEffect
 
+            // Nothing is being sung: the run-in before the first line. Where
+            // the page goes depends on whether playback is active. If the song
+            // is actually playing — including for the first time, a repeat, or
+            // a restart after pause before anything has been reached — park at
+            // the intro so the panel is ready where the singing will start.
+            // If playback is paused or stopped and already past its run-in,
+            // keep the page at the row it reached, because the user placed it
+            // there while reading.
             if (anchorIndex < 0) {
-                // Nothing has been reached yet — the run-in before the first
-                // line. Park the page on the first row once per run-in, so the
-                // line the singing will start on is already waiting at the
-                // anchor — and only once, because a page read by hand through a
-                // long intro must not be pulled back to the top of the list
-                // again while there is still nothing being sung.
-                if (parkedLyrics == lyrics && !sungSincePark) return@LaunchedEffect
-                listState.scrollToItem(0)
-                parkedLyrics = lyrics
-                sungSincePark = false
+                if (!parkedAtPausedPosition) {
+                    listState.scrollToItem(0)
+                    parkedAtPausedPosition = true
+                }
                 return@LaunchedEffect
             }
-            sungSincePark = true
+            parkedAtPausedPosition = false
 
             // Lyrics can land while the song is already playing. Wait for the
             // list to be measured rather than dropping the follow — nothing

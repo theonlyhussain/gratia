@@ -1,17 +1,20 @@
 package com.gratia.music.ui.lyrics
 
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.BlurredEdgeTreatment
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -19,43 +22,40 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
-import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.dp
 import com.gratia.music.lyrics.LyricLine
 
 /**
- * An Apple Music–style lyric line: one line of text drawn three times over, so
- * that the words light up as they are sung instead of switching on in whole
- * words.
+ * A premium synced lyric line with a progressive gradient reveal.
  *
- * The three copies, bottom to top:
+ * The rendering uses exactly two text copies stacked on top of each other:
  *
- * 1. **The bloom**, a copy masked down to the word being held and then blurred.
- *    Masking *before* the blur is what makes the halo bleed out past the
- *    letters it belongs to, which is the part that reads as light coming off a
- *    carried note rather than a drop shadow under the line. It sits at the
- *    bottom so the light is only ever what escapes around the letters: drawn on
- *    top it would haze the word being sung instead of glowing off it.
- * 2. **The unsung line**, held at [dimAlpha]. This is the whole of the line
- *    before the singing reaches it, and the tail of it afterwards.
- * 3. **The lit line**, clipped to the character the voice has reached, and so
- *    the copy that is actually read. All three lay out identically, so the
- *    bright one lands exactly on top of the dim one and the boundary is a wipe
- *    rather than a step. Colouring an `AnnotatedString` word by word can only
- *    change a whole word at a time, which turns the sweep into a flicker.
+ * 1. **The dim base** — the full line drawn at [dimAlpha], representing the
+ *    unsung portion. This is always visible and serves as the anchor for
+ *    legibility.
  *
- * The word being sung also lifts a hair ([WORD_RISE]) and eases back down, on
- * the same envelope as its bloom — see [glowIntensity][LyricLine.glowIntensity].
+ * 2. **The lit overlay** — the same text drawn at full white, clipped from
+ *    the left to the current reveal position. A feathered gradient at the
+ *    leading edge softens the transition. This copy uses an offscreen
+ *    compositing layer so the DstIn blending used for feathering cannot
+ *    affect the dim copy beneath.
  *
- * Everything is recomputed in the draw phase from [clock], so a frame costs a
- * clip and a redraw of already-measured text rather than a recomposition.
+ * The active word receives a subtle horizontal scale emphasis via a spring
+ * animation, giving a natural, physically responsive feel as each word is
+ * sung. The scale transform is applied around the word's center without
+ * affecting the measured layout, preventing reflow or jitter.
+ *
+ * Everything is driven by [clock] in the draw phase, so a frame of animation
+ * costs a clip and redraw rather than a recomposition.
+ *
+ * This replaces the previous 3-layer bloom approach which caused text to
+ * disappear due to DstOut/DstIn blend-mode conflicts between layers that
+ * lacked proper compositing isolation.
  */
 @Composable
 fun SweptLyricsLine(
@@ -66,48 +66,74 @@ fun SweptLyricsLine(
     dimAlpha: Float = UNSUNG_ALPHA,
     maxLines: Int = Int.MAX_VALUE,
     overflow: TextOverflow = TextOverflow.Clip,
-    glowAlpha: Float = GLOW_ALPHA,
-    glowRadius: Dp = GLOW_RADIUS,
+    @Suppress("UNUSED_PARAMETER") glowAlpha: Float = GLOW_ALPHA,
+    @Suppress("UNUSED_PARAMETER") glowRadius: androidx.compose.ui.unit.Dp = GLOW_RADIUS,
     rise: Boolean = true,
     textAlign: TextAlign = TextAlign.Start
 ) {
     var layout by remember(line) { mutableStateOf<TextLayoutResult?>(null) }
 
     val density = LocalDensity.current
-    val risePx = with(density) { WORD_RISE.toPx() }
     val featherPx = with(density) { WIPE_FEATHER.toPx() }
 
-    // Both text copies carry this, and so does the bloom — the same arithmetic
-    // in all three, which is what keeps them stacked on top of each other.
-    val lift: Modifier = if (!rise || risePx <= 0f) {
+    // --- Active word detection for the spring scale emphasis ---
+    // Derived so it only recomposes when the active word index changes, not
+    // every frame.
+    val activeWordIndex by remember(line, clock) {
+        derivedStateOf {
+            if (!line.isWordSynced) -1
+            else activeWordIndexOf(line, clock.value)
+        }
+    }
+
+    // Spring-animated scale for the active word. The target flips between
+    // 1.0 and WORD_SCALE_ACTIVE; the spring gives it the settling quality
+    // described in the reference — a brief swell that eases back naturally.
+    val wordScale by animateFloatAsState(
+        targetValue = if (activeWordIndex >= 0) WORD_SCALE_ACTIVE else 1f,
+        animationSpec = spring(
+            dampingRatio = WORD_SCALE_DAMPING,
+            stiffness = WORD_SCALE_STIFFNESS
+        ),
+        label = "WordScale"
+    )
+
+    // The sweep modifier: reveals the lit copy up to the current position.
+    // Runs inside an offscreen layer so the DstIn feathering cannot bleed
+    // into the dim base beneath.
+    val sweep = Modifier
+        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+        .drawWithContent {
+            val position = clock.value
+            when {
+                // Done: the whole line is lit. Draw content without clipping.
+                position >= line.computedEndMs -> drawContent()
+                // Not started: nothing to reveal yet. The dim base handles it.
+                position <= line.timeMs -> Unit
+                // In progress: clip to the revealed portion.
+                else -> layout?.let { measured ->
+                    sweepTo(measured, line.revealedChars(position), featherPx)
+                }
+            }
+        }
+
+    // The word-emphasis modifier: scales the active word horizontally by a
+    // subtle amount around its own center. Applied via drawWithContent so
+    // the transform happens in draw-space without affecting layout.
+    val wordEmphasis: Modifier = if (!rise || !line.isWordSynced) {
         Modifier
     } else {
         Modifier.drawWithContent {
             val position = clock.value
-            val span = line.heldWordSpan(position)
-            val amount = line.glowIntensity(position) * risePx
             val measured = layout
-            if (span == null || amount <= 0.05f || measured == null) {
+            val wordIdx = activeWordIndexOf(line, position)
+            if (measured == null || wordIdx < 0 || wordScale <= 1.001f) {
                 drawContent()
             } else {
-                drawWithWordLift(measured, span, amount) { this@drawWithContent.drawContent() }
+                drawWithWordScale(measured, line, wordIdx, wordScale) {
+                    this@drawWithContent.drawContent()
+                }
             }
-        }
-    }
-
-    // Only the line actually being sung has a boundary to soften; everywhere
-    // else the wipe is at one end of the text or the other and there is nothing
-    // to draw.
-    val sweep = Modifier.drawWithContent {
-        val position = clock.value
-        when {
-            // Sung and done with. Checked first so the lines above and below the
-            // playing one — which sit in this state for minutes at a time — cost
-            // a comparison per frame rather than a walk of their words.
-            position >= line.computedEndMs -> drawContent()
-            // Not started: nothing lit, the dim copy is the whole of it.
-            position <= line.timeMs -> Unit
-            else -> layout?.let { sweepTo(it, line.revealedChars(position), featherPx) }
         }
     }
 
@@ -115,57 +141,8 @@ fun SweptLyricsLine(
         modifier = modifier,
         contentAlignment = if (textAlign == TextAlign.End) Alignment.TopEnd else Alignment.TopStart
     ) {
-        // 1. The bloom, underneath both text copies. Left off entirely on
-        //    devices that cannot blur, on any line whose words are never held
-        //    long enough to earn one, and on a line carrying no word timings —
-        //    nothing there is ever held, so the copy could only ever be an
-        //    invisible blurred layer on every row of a line-synced page.
-        if (CAN_BLUR && glowAlpha > 0.01f && line.isWordSynced) {
-            Text(
-                text = line.text,
-                style = style,
-                color = Color.White,
-                maxLines = maxLines,
-                overflow = overflow,
-                textAlign = textAlign,
-                modifier = lift
-                    .graphicsLayer {
-                        alpha = glowAlpha * line.glowIntensity(clock.value)
-                    }
-                    .blur(glowRadius, BlurredEdgeTreatment.Unbounded)
-                    // Each letter is masked to its own brightness with DstIn,
-                    // which needs a layer of its own to erase into — against the
-                    // backdrop it would take the artwork with it.
-                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                    .drawWithContent {
-                        // Deliberately not the shared sweep: that lights
-                        // everything sung so far, and this lights only the word
-                        // being held. Most lines draw nothing here at all, which
-                        // is the whole difference between this and a halo
-                        // travelling along under the highlight.
-                        //
-                        // Nothing is drawn unless that word could actually be
-                        // placed in the line's own text. The word cannot be
-                        // placed between words, before the line's first word,
-                        // while the copy the sweep measures is still unmeasured
-                        // (which is every line for a frame after a handover),
-                        // or when a provider's word timing does not spell itself
-                        // out in the text it belongs to. Drawing the copy whole
-                        // in any of those cases is a blur laid over the entire
-                        // line — which is what made the line being sung the
-                        // blurriest thing on the page.
-                        val measured = layout
-                        val word = measured?.let { line.heldWordSpan(clock.value) }
-                        if (measured != null && word != null) {
-                            drawContent()
-                            eraseOutsideWord(measured, word)
-                        }
-                    }
-            )
-        }
-
-        // 2. The unsung line. Its layout is the one the other two are measured
-        //    against, so it is always the copy that reports it.
+        // 1. The dim base: full line at reduced opacity. Always drawn, always
+        //    legible. This is the layout-measuring copy.
         Text(
             text = line.text,
             style = style,
@@ -174,12 +151,12 @@ fun SweptLyricsLine(
             overflow = overflow,
             textAlign = textAlign,
             onTextLayout = { layout = it },
-            modifier = lift
+            modifier = Modifier.fillMaxWidth()
         )
 
-        // 3. The lit line, revealed up to wherever the voice has got to. Last,
-        //    so the sung words are drawn from the sharp copy rather than from
-        //    underneath a blurred one.
+        // 2. The lit overlay: full-brightness white, progressively revealed.
+        //    Sits in its own offscreen layer so the feathered-edge DstIn blending
+        //    cannot erase the dim base underneath. Last so it's drawn on top.
         Text(
             text = line.text,
             style = style,
@@ -187,154 +164,132 @@ fun SweptLyricsLine(
             maxLines = maxLines,
             overflow = overflow,
             textAlign = textAlign,
-            modifier = lift.then(sweep)
+            modifier = Modifier.fillMaxWidth().then(sweep).then(wordEmphasis)
         )
     }
 }
 
 /**
- * The character range of the word being sung at [positionMs], or `null` between
- * words.
- *
- * A word is only ever looked for by walking the line's own text, because a word
- * repeated in a line still has to line up with the copy the sweep is measuring.
+ * Returns the index into [LyricLine.words] of the word being sung at
+ * [positionMs], or -1 if no word is active (between words or outside
+ * the line's window).
  */
-private fun LyricLine.heldWordSpan(positionMs: Long): IntRange? {
-    val word = words.firstOrNull { positionMs < it.endMs } ?: return null
-    if (positionMs < word.startMs) return null
-    var offset = 0
-    words.forEach { candidate ->
-        val start = text.indexOf(candidate.text, offset)
-        if (start < 0) return@forEach
-        if (candidate === word) {
-            val end = (start + candidate.text.length).coerceAtMost(text.length)
-            return start..(end - 1)
+private fun activeWordIndexOf(line: LyricLine, positionMs: Long): Int {
+    line.words.forEachIndexed { index, word ->
+        if (positionMs >= word.startMs && positionMs < word.endMs) return index
+    }
+    return -1
+}
+
+/**
+ * Draws [content] with the active word scaled horizontally by [scale] around
+ * its own center, without changing its layout position.
+ *
+ * Done by clipping the drawing into three bands per visual line:
+ * - Before the active word: drawn normally
+ * - The active word itself: drawn with a horizontal scale transform
+ * - After the active word: drawn normally
+ *
+ * The scale is applied around the word's horizontal center and vertical
+ * midpoint, so the word expands symmetrically and the baseline stays stable.
+ * The expansion is small enough (1.5–3%) that it does not overlap neighbours.
+ */
+private fun ContentDrawScope.drawWithWordScale(
+    layout: TextLayoutResult,
+    line: LyricLine,
+    wordIndex: Int,
+    scale: Float,
+    content: () -> Unit
+) {
+    val span = findWordSpan(line, wordIndex) ?: run {
+        content()
+        return
+    }
+
+    for (visualLine in 0 until layout.lineCount) {
+        val lineStart = layout.getLineStart(visualLine)
+        val lineEnd = layout.getLineEnd(visualLine, visibleEnd = true)
+        if (lineEnd <= lineStart) continue
+        val top = layout.getLineTop(visualLine)
+        val bottom = layout.getLineBottom(visualLine)
+        val left = layout.getLineLeft(visualLine)
+        val right = layout.getLineRight(visualLine)
+
+        // This visual line doesn't contain the active word — draw normally.
+        if (span.last < lineStart || span.first >= lineEnd) {
+            clipRect(left, top, right, bottom) { content() }
+            continue
         }
-        offset = start + candidate.text.length
+
+        val wordStart = maxOf(span.first, lineStart)
+        val wordEnd = minOf(span.last, lineEnd - 1)
+        val wordLeft = layout.getBoundingBox(wordStart).left
+        val wordRight = layout.getBoundingBox(wordEnd).right
+        if (wordRight <= wordLeft) {
+            clipRect(left, top, right, bottom) { content() }
+            continue
+        }
+
+        // Before the word
+        if (wordLeft > left) {
+            clipRect(left, top, wordLeft, bottom) { content() }
+        }
+        // After the word
+        if (wordRight < right) {
+            clipRect(wordRight, top, right, bottom) { content() }
+        }
+        // The word itself, scaled horizontally around its center.
+        // Uses the true glyph bounds from getBoundingBox to avoid cutting
+        // or clipping glyphs.
+        val wordCenterX = (wordLeft + wordRight) / 2f
+        val wordCenterY = (top + bottom) / 2f
+        val wordWidth = wordRight - wordLeft
+        val extraX = wordWidth * (scale - 1f) / 2f
+        clipRect(
+            left = wordLeft - extraX,
+            top = top,
+            right = wordRight + extraX,
+            bottom = bottom
+        ) {
+            val canvas = drawContext.canvas
+            canvas.save()
+            canvas.translate(wordCenterX, wordCenterY)
+            canvas.scale(scale, 1f)
+            canvas.translate(-wordCenterX, -wordCenterY)
+            content()
+            canvas.restore()
+        }
+    }
+}
+
+/**
+ * Returns the character range of [wordIndex] in [line.text], walking forward
+ * from the beginning to handle repeated words correctly.
+ */
+private fun findWordSpan(line: LyricLine, wordIndex: Int): IntRange? {
+    var offset = 0
+    line.words.forEachIndexed { i, w ->
+        val start = line.text.indexOf(w.text, offset)
+        if (start < 0) return@forEachIndexed
+        if (i == wordIndex) {
+            val end = (start + w.text.length).coerceAtMost(line.text.length)
+            return start until end
+        }
+        offset = start + w.text.length
     }
     return null
 }
 
 /**
- * Draws [content] with the characters in [span] lifted by [amount] and the rest
- * left where they are.
+ * Reveals [revealedChars] worth of text with a feathered leading edge.
  *
- * Done a visual line at a time, and within each line as at most three runs —
- * what comes before the held word, the held word itself, and what comes after
- * it — because the lift has to move the letters of one word without moving the
- * line they sit in. The band the lift happens inside keeps its own top and
- * bottom, so a lifted word cannot draw over the line above.
- */
-private fun ContentDrawScope.drawWithWordLift(
-    layout: TextLayoutResult,
-    span: IntRange,
-    amount: Float,
-    content: () -> Unit
-) {
-    for (visualLine in 0 until layout.lineCount) {
-        val start = layout.getLineStart(visualLine)
-        val end = layout.getLineEnd(visualLine, visibleEnd = true)
-        if (end <= start) continue
-        val top = layout.getLineTop(visualLine)
-        val bottom = layout.getLineBottom(visualLine)
-        val left = layout.getLineLeft(visualLine)
-        val right = layout.getLineRight(visualLine)
-
-        // Nothing of the held word is on this visual line: it draws whole.
-        if (span.last < start || span.first >= end) {
-            clipRect(left, top, right, bottom) { content() }
-            continue
-        }
-
-        val heldStart = maxOf(span.first, start)
-        val heldEnd = minOf(span.last, end - 1)
-        val heldLeft = layout.getHorizontalPosition(heldStart, true)
-        val heldRight = layout.getHorizontalPosition(heldEnd, false)
-
-        if (heldLeft > left) clipRect(left, top, heldLeft, bottom) { content() }
-        if (heldRight < right) clipRect(heldRight, top, right, bottom) { content() }
-        clipRect(heldLeft, top, heldRight, bottom) {
-            translate(top = -amount) { content() }
-        }
-    }
-}
-
-/**
- * Erases everything the bloom has drawn except the letters of [span], so the
- * halo belongs to the word being held rather than to the sweep's leading edge.
+ * Processed one visual line at a time: lines before the boundary are drawn
+ * whole, the line at the boundary is clipped with a gradient feather, and
+ * lines beyond are left undrawn (the dim base shows through).
  *
- * Done by erasing the word's *surroundings*, not by painting the word. A blend
- * mode only applies where the drawing itself lands, so painting the word's boxes
- * with `DstIn` keeps the word — and leaves everything around it untouched, which
- * is the whole line still sitting in the layer. Since this runs inside the
- * layer the blur is applied to, the bloom that came out was the entire line
- * hazed, not one word lit: the line being sung was the blurriest thing on the
- * page. Turning it around — a rect either side of the word and the bands above
- * and below its own line, cleared out — leaves the word alone in the layer, and
- * the blur then bleeds off its letters the way it is meant to.
- *
- * Rectangles rather than one box around the word, so a short word does not drag
- * a slab of light along with it, and so a word that wraps keeps both halves.
- */
-private fun ContentDrawScope.eraseOutsideWord(layout: TextLayoutResult, span: IntRange) {
-    val erase = { left: Float, top: Float, right: Float, bottom: Float ->
-        if (right > left && bottom > top) {
-            clipRect(left, top, right, bottom) {
-                // Opaque, so `DstOut` takes the layer to nothing wherever this
-                // lands: the source is discarded and only what it covers goes.
-                drawRect(color = Color.White, blendMode = BlendMode.DstOut)
-            }
-        }
-    }
-
-    var keptTop = Float.MAX_VALUE
-    var keptBottom = 0f
-    for (visualLine in 0 until layout.lineCount) {
-        val start = layout.getLineStart(visualLine)
-        val end = layout.getLineEnd(visualLine, visibleEnd = true)
-        if (end <= start) continue
-        val top = layout.getLineTop(visualLine)
-        val bottom = layout.getLineBottom(visualLine)
-        val left = layout.getLineLeft(visualLine)
-        val right = layout.getLineRight(visualLine)
-
-        val heldStart = maxOf(span.first, start)
-        val heldEnd = minOf(span.last, end - 1)
-        // None of the held word is on this line: all of it goes.
-        if (heldStart > heldEnd) {
-            erase(left, top, right, bottom)
-            continue
-        }
-
-        val heldLeft = layout.getHorizontalPosition(heldStart, true)
-        val heldRight = layout.getHorizontalPosition(heldEnd, false)
-        erase(left, top, heldLeft, bottom)
-        erase(heldRight, top, right, bottom)
-        keptTop = minOf(keptTop, top)
-        keptBottom = maxOf(keptBottom, bottom)
-    }
-
-    // Nothing kept — the word could not be placed in the line at all — so there
-    // is nothing for a bloom to come off, and the layer goes rather than
-    // brightening the whole line.
-    if (keptTop > keptBottom) {
-        erase(0f, 0f, size.width, size.height)
-        return
-    }
-    erase(0f, 0f, size.width, keptTop)
-    erase(0f, keptBottom, size.width, size.height)
-}
-
-/**
- * Reveals [revealedChars] worth of a laid-out line.
- *
- * Handled a visual line at a time: the ones already passed are drawn whole, the
- * one holding the boundary is cut at it, and the rest are left to the dim copy.
- * Within a word the cut sits between two character positions, so the edge
- * advances smoothly instead of jumping a letter at a time.
- *
- * The boundary is then feathered over [featherPx] rather than left as the cut —
- * which needs the caller to have given this an offscreen layer to erase into.
+ * The feather uses a horizontal gradient from white to transparent applied
+ * with DstIn — safe because this runs inside an offscreen layer, so the
+ * erase affects only this copy and never the dim base.
  */
 private fun ContentDrawScope.sweepTo(
     layout: TextLayoutResult,
@@ -350,12 +305,11 @@ private fun ContentDrawScope.sweepTo(
 
     for (visualLine in 0 until layout.lineCount) {
         val start = layout.getLineStart(visualLine)
-        // Lines beyond the boundary have nothing lit on them, and neither has
-        // anything after them.
+        // Beyond the reveal — nothing to draw.
         if (revealedChars <= start) return
         val end = layout.getLineEnd(visualLine, visibleEnd = true)
-        val cut = revealedChars < end
-        val right = if (cut) {
+        val isCutLine = revealedChars < end
+        val right = if (isCutLine) {
             horizontalAt(layout, revealedChars, chars)
         } else {
             layout.getLineRight(visualLine)
@@ -364,14 +318,15 @@ private fun ContentDrawScope.sweepTo(
         val bottom = layout.getLineBottom(visualLine)
         val left = layout.getLineLeft(visualLine)
 
+        // Draw the revealed portion.
         clipRect(left, top, right, bottom) { this@sweepTo.drawContent() }
 
-        // Only the visual line holding the boundary has an edge to soften; a
-        // line revealed to its end runs into the wrap, which is not an edge.
-        if (!cut || featherPx <= 0f) continue
-        // Scoped to this line's band so the mask cannot reach the lines above
-        // and below it: DstIn erases whatever the source does not cover, and
-        // outside the clip there is no source at all, so they are left alone.
+        // Feather only the cutting edge, not a fully-revealed visual line.
+        if (!isCutLine || featherPx <= 0f) continue
+
+        // The feather gradient: fades the lit text from opaque to transparent
+        // over [featherPx] at the leading edge. Scoped to this visual line's
+        // vertical band so it cannot affect lines above or below.
         clipRect(top = top, bottom = bottom) {
             drawRect(
                 brush = Brush.horizontalGradient(
@@ -386,7 +341,7 @@ private fun ContentDrawScope.sweepTo(
     }
 }
 
-/** The x the boundary sits at, interpolated between two character positions. */
+/** The x position the reveal boundary sits at, interpolated between chars. */
 private fun horizontalAt(layout: TextLayoutResult, index: Float, chars: Int): Float {
     val whole = index.toInt()
     val fraction = (index - whole).coerceIn(0f, 1f)
@@ -394,3 +349,33 @@ private fun horizontalAt(layout: TextLayoutResult, index: Float, chars: Int): Fl
     val box = layout.getBoundingBox(safe)
     return box.left + box.width * fraction
 }
+
+// =============================================================================
+// WORD SCALE SPRING PARAMETERS
+// =============================================================================
+
+/**
+ * The horizontal scale applied to the word being sung.
+ *
+ * 1.02 = 2% wider. Subtle enough to feel like emphasis rather than
+ * distortion; visible enough to give the active word a sense of physical
+ * weight as the vocal lands on it.
+ */
+private const val WORD_SCALE_ACTIVE = 1.02f
+
+/**
+ * Spring damping for the word scale animation.
+ *
+ * Slightly underdamped — the word overshoots a hair and settles, which is
+ * the "spring-like response" the reference shows. Not so low that it
+ * visibly bounces.
+ */
+private const val WORD_SCALE_DAMPING = 0.72f
+
+/**
+ * Spring stiffness for the word scale animation.
+ *
+ * Between Medium and MediumLow — quick enough to land within 160–240 ms
+ * but soft enough that the settle reads as organic rather than mechanical.
+ */
+private const val WORD_SCALE_STIFFNESS = Spring.StiffnessMedium

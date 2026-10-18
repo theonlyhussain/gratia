@@ -56,11 +56,13 @@ class LyricsReadabilityTest {
     @Test
     fun noRowStillOnScreenIsFadedAway() {
         // The old ladders ran down to 0.16, which over dark artwork is a row
-        // that is no longer read as being there at all. Every rung is now a
+        // that is no longer read as being there at all — and the 0.3–0.4 the
+        // ladders were later floored at still read as faded once the falloff's
+        // own blur sat on top of it. Every rung is now at least a 0.4 — a
         // floor a reader looking ahead or back can still read.
         ladder.forEach { (side, distance) ->
             val alpha = lyricRowAlpha(side, distance)
-            assertTrue("$side at $distance is effectively invisible: $alpha", alpha >= 0.3f)
+            assertTrue("$side at $distance is effectively invisible: $alpha", alpha >= 0.4f)
             assertTrue("$side at $distance is out of range: $alpha", alpha <= 1f)
         }
     }

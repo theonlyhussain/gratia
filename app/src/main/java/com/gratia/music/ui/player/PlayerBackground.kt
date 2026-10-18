@@ -30,17 +30,17 @@ fun PlayerBackground(
 ) {
     val motion = GratiaTheme.motion
 
-    // Smooth color crossfade for the overlay when song changes
-    val overlayColor by animateColorAsState(
-        targetValue = dominantColor.copy(alpha = 0.5f),
+    // Smooth color crossfade for the ambient tint when song changes
+    val ambientTint by animateColorAsState(
+        targetValue = dominantColor.copy(alpha = 0.22f),
         animationSpec = tween(motion.hero, easing = motion.standardEasing),
-        label = "bgOverlayColor"
+        label = "bgAmbientTint"
     )
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color(0xFF090909))
+            .background(Color(0xFF0D0D0E))
     ) {
         if (coverArtPath != null) {
             AsyncImage(
@@ -49,19 +49,37 @@ fun PlayerBackground(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .fillMaxSize()
-                    // Extreme blur to create the atmospheric effect
+                    // Scale up by 30% so the heavy blur does not pull in dark window border edges
+                    .graphicsLayer {
+                        scaleX = 1.3f
+                        scaleY = 1.3f
+                        alpha = 0.75f
+                    }
+                    // Atmospheric multi-pass blur for deep, smooth diffusion matching the reference
                     .blur(radius = 80.dp)
-                    // Dim the image slightly to ensure text legibility
-                    .graphicsLayer { alpha = 0.8f }
             )
         }
 
-        // Tint overlay based on the dominant color and dark gradient
+        // Ambient artwork-derived color tint to harmonize the palette
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(overlayColor)
-                .background(Color.Black.copy(alpha = 0.4f)) // Additional darkening
+                .background(ambientTint)
+        )
+
+        // Vertical vignette scrim: darker at top (status bar) and bottom (controls),
+        // leaving the lyrics reading zone rich in color yet high in contrast
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    androidx.compose.ui.graphics.Brush.verticalGradient(
+                        0.0f to Color.Black.copy(alpha = 0.40f),
+                        0.35f to Color.Black.copy(alpha = 0.18f),
+                        0.70f to Color.Black.copy(alpha = 0.35f),
+                        1.0f to Color.Black.copy(alpha = 0.72f)
+                    )
+                )
         )
     }
 }
