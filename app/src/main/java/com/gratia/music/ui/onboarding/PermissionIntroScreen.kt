@@ -20,19 +20,18 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.systemBarsPadding
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Text
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -41,16 +40,21 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.gratia.music.data.SettingsDataStore
+import com.gratia.music.ui.glass.LocalLiquidGlassBackdrop
+import com.gratia.music.ui.glass.LocalLiquidGlassState
+import com.gratia.music.ui.glass.optionalLayerBackdrop
+import com.gratia.music.ui.glass.rememberOptionalLayerBackdrop
 import com.gratia.music.ui.theme.GratiaTheme
 import com.gratia.music.ui.theme.Inter
 import com.gratia.music.ui.theme.SpaceGrotesk
@@ -94,14 +98,28 @@ fun PermissionIntroScreen(
         }
     }
 
+    val glassState = LocalLiquidGlassState.current
+    val screenBackdrop = rememberOptionalLayerBackdrop(enabled = glassState.isActive)
+    val bgColor = GratiaTheme.colors.background
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(GratiaTheme.colors.background)
-            .systemBarsPadding()
+            .background(bgColor)
     ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .optionalLayerBackdrop(screenBackdrop)
+                .background(bgColor),
+        )
+
+        CompositionLocalProvider(LocalLiquidGlassBackdrop provides screenBackdrop) {
         AnimatedVisibility(
             visible = showContent,
+            modifier = Modifier
+                .fillMaxSize()
+                .systemBarsPadding(),
             enter = fadeIn(animationSpec = tween(600)) + slideInVertically(
                 initialOffsetY = { 50 },
                 animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessLow)
@@ -225,6 +243,7 @@ fun PermissionIntroScreen(
                     )
                 }
             }
+        }
         }
     }
 }

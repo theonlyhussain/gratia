@@ -36,29 +36,79 @@ object CoverColorCache {
      * Returns fallback colors if extraction fails or no cover exists.
      */
     suspend fun getColors(songId: String, coverArtPath: String?): CoverColors {
-        // Check cache first
-        cache[songId]?.let { return it }
+        val canonicalKey = com.gratia.music.artwork.ArtworkUrlTransformer.canonicalIdentity(coverArtPath) ?: ""
+        val cacheKey = "$songId|$canonicalKey"
+        synchronized(cache) {
+            cache[cacheKey]?.let { return it }
+        }
 
         if (coverArtPath.isNullOrBlank()) return FALLBACK
 
         return withContext(Dispatchers.IO) {
             try {
-                // Decode a small version of the cover for color extraction
-                val options = BitmapFactory.Options().apply {
-                    inJustDecodeBounds = true
+                val bitmap: Bitmap? = when {
+                    coverArtPath.startsWith("http://") || coverArtPath.startsWith("https://") -> {
+                        val context = com.gratia.music.GratiaApp.instance
+                        val bucketPx = com.gratia.music.artwork.ArtworkQuality.PREVIEW.maxPx
+                        val bucketKey = com.gratia.music.artwork.ArtworkUrlTransformer.bucketCacheKey(coverArtPath, bucketPx)
+                        val request = coil.request.ImageRequest.Builder(context)
+                            .data(
+                                com.gratia.music.artwork.ArtworkUrlTransformer.transformForBucket(
+                                    coverArtPath,
+                                    bucketPx,
+                                ) ?: coverArtPath
+                            )
+                            .size(100)
+                            .apply {
+                                if (bucketKey != null) {
+                                    diskCacheKey(bucketKey)
+                                    memoryCacheKey(coil.memory.MemoryCache.Key("$bucketKey#palette"))
+                                }
+                            }
+                            .allowHardware(false)
+                            .build()
+                        val result = (coil.Coil.imageLoader(context).execute(request) as? coil.request.SuccessResult)?.drawable
+                        (result as? android.graphics.drawable.BitmapDrawable)?.bitmap
+                    }
+                    coverArtPath.startsWith("content://") -> {
+                        val context = com.gratia.music.GratiaApp.instance
+                        val uri = android.net.Uri.parse(coverArtPath)
+                        context.contentResolver.openInputStream(uri)?.use { stream ->
+                            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeStream(stream, null, options)
+                            val maxDim = maxOf(options.outWidth, options.outHeight)
+                            val sample = maxOf(1, maxDim / 100)
+                            context.contentResolver.openInputStream(uri)?.use { stream2 ->
+                                val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sample }
+                                BitmapFactory.decodeStream(stream2, null, decodeOptions)
+                            }
+                        }
+                    }
+                    else -> {
+                        val path = if (coverArtPath.startsWith("file://")) {
+                            android.net.Uri.parse(coverArtPath).path ?: ""
+                        } else {
+                            coverArtPath
+                        }
+                        val file = java.io.File(path)
+                        if (file.exists()) {
+                            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeFile(file.absolutePath, options)
+                            val maxDim = maxOf(options.outWidth, options.outHeight)
+                            options.inSampleSize = maxOf(1, maxDim / 100)
+                            options.inJustDecodeBounds = false
+                            val b = BitmapFactory.decodeFile(file.absolutePath, options)
+                            b
+                        } else null
+                    }
                 }
-                BitmapFactory.decodeFile(coverArtPath, options)
 
-                // Calculate sample size for ~100px image (fast extraction)
-                val maxDim = maxOf(options.outWidth, options.outHeight)
-                options.inSampleSize = maxOf(1, maxDim / 100)
-                options.inJustDecodeBounds = false
-
-                val bitmap = BitmapFactory.decodeFile(coverArtPath, options)
-                    ?: return@withContext FALLBACK
+                if (bitmap == null) return@withContext FALLBACK
 
                 val palette = Palette.from(bitmap).maximumColorCount(8).generate()
-                bitmap.recycle()
+                if (!coverArtPath.startsWith("http")) {
+                    bitmap.recycle()
+                }
 
                 val colors = CoverColors(
                     dominant = palette.getDominantColor(0xFF1B1716.toInt()).toComposeColor(),
@@ -67,9 +117,8 @@ object CoverColorCache {
                     lightMuted = palette.getLightMutedColor(0xFF2D1E1D.toInt()).toComposeColor()
                 )
 
-                // Cache result
                 synchronized(cache) {
-                    cache[songId] = colors
+                    cache[cacheKey] = colors
                     if (cache.size > MAX_CACHE_SIZE) {
                         cache.remove(cache.keys.first())
                     }

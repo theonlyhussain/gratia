@@ -14,19 +14,15 @@ import com.gratia.music.ui.theme.GratiaTheme
 import com.gratia.music.ui.theme.Inter
 import com.gratia.music.ui.theme.SpaceGrotesk
 import com.gratia.music.ui.player.formatTime
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SongInfoDialog(
     song: SongEntity,
+    durationMsOverride: Long? = null,
     onDismiss: () -> Unit
 ) {
-    val dateFormat = SimpleDateFormat("MMM dd, yyyy", Locale.getDefault())
-    val dateAdded = dateFormat.format(Date(song.createdAt))
-
+    val effectiveDurationMs = if (song.durationMs > 0L) song.durationMs else (durationMsOverride ?: 0L)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -44,16 +40,15 @@ fun SongInfoDialog(
             ) {
                 InfoItem("Title", song.title)
                 InfoItem("Artist", song.artist)
-                InfoItem("Album", song.album ?: "Unknown")
-                HorizontalDivider(color = GratiaTheme.colors.glassBorder)
-                InfoItem("Duration", formatTime(song.durationMs))
-                InfoItem("File Path", song.storagePath ?: "Unknown")
-                InfoItem("Date Added", dateAdded)
-                InfoItem("Play Count", "${song.playCount} plays")
-                if (song.totalListenTime > 0) {
-                    val listenMins = song.totalListenTime / 60000
-                    val listenSecs = (song.totalListenTime % 60000) / 1000
-                    InfoItem("Total Time Played", "${listenMins}m ${listenSecs}s")
+                InfoItem("Album", song.album?.takeIf { it.isNotBlank() } ?: "Single")
+                if (effectiveDurationMs > 0L || !song.storagePath.isNullOrBlank()) {
+                    HorizontalDivider(color = GratiaTheme.colors.glassBorder)
+                }
+                if (effectiveDurationMs > 0L) {
+                    InfoItem("Duration", formatTime(effectiveDurationMs))
+                }
+                song.storagePath?.takeIf { it.isNotBlank() }?.let { path ->
+                    InfoItem("File Path", path)
                 }
             }
         },
@@ -65,7 +60,7 @@ fun SongInfoDialog(
                 Text("Close", fontFamily = Inter, fontWeight = FontWeight.SemiBold)
             }
         },
-        containerColor = GratiaTheme.colors.surface,
+        containerColor = com.gratia.music.ui.glass.LiquidGlassOverlayContainerColor(GratiaTheme.colors.surface),
         shape = RoundedCornerShape(16.dp)
     )
 }

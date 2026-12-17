@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.sp
 import com.gratia.music.GratiaApp
 import com.gratia.music.data.repository.SongRepository
 import com.gratia.music.player.PlayerViewModel
+import com.gratia.music.player.PlaybackOrigin
 import com.gratia.music.ui.components.EmptyStateView
 import com.gratia.music.ui.components.SongRow
 import com.gratia.music.ui.theme.GratiaTheme
@@ -30,8 +31,21 @@ import com.gratia.music.ui.theme.SpaceGrotesk
 
 @Composable
 fun FavoritesScreen(playerViewModel: PlayerViewModel) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val settingsDataStore = remember { com.gratia.music.data.SettingsDataStore(context) }
+    val onlineDataEnabled by settingsDataStore.onlineDataEnabledFlow.collectAsState(initial = true)
+    val isOnline by com.gratia.music.data.network.NetworkMonitor.isOnline.collectAsState()
+    val isEffectiveOffline = com.gratia.music.data.local.LocalAudioAvailability.isEffectiveOffline(isOnline, onlineDataEnabled)
+
     val songRepo = remember { SongRepository(GratiaApp.instance.database.songDao()) }
-    val favorites by songRepo.getFavorites().collectAsState(initial = emptyList())
+    val favoritesRaw by songRepo.getFavorites().collectAsState(initial = emptyList())
+    val favorites = remember(favoritesRaw, isEffectiveOffline, context) {
+        if (isEffectiveOffline) {
+            favoritesRaw.filter { com.gratia.music.data.local.LocalAudioAvailability.isAudioPlayableOffline(it, context) }
+        } else {
+            favoritesRaw
+        }
+    }
     val currentSong by playerViewModel.currentSong.collectAsState()
     val isPlaying by playerViewModel.isPlaying.collectAsState()
     val view = androidx.compose.ui.platform.LocalView.current
@@ -112,7 +126,7 @@ fun FavoritesScreen(playerViewModel: PlayerViewModel) {
                             Button(
                                 onClick = { 
                                     haptics.light(view)
-                                    playerViewModel.playSong(favorites.first(), favorites) 
+                                    playerViewModel.playSong(favorites.first(), favorites, PlaybackOrigin.FAVORITES) 
                                 },
                                 modifier = Modifier.weight(1f).height(50.dp),
                                 colors = ButtonDefaults.buttonColors(
@@ -131,7 +145,7 @@ fun FavoritesScreen(playerViewModel: PlayerViewModel) {
                                     haptics.light(view)
                                     if (favorites.isNotEmpty()) {
                                         playerViewModel.toggleShuffle()
-                                        playerViewModel.playSong(favorites.random(), favorites)
+                                        playerViewModel.playSong(favorites.random(), favorites, PlaybackOrigin.FAVORITES)
                                     }
                                 },
                                 modifier = Modifier.weight(1f).height(50.dp),
@@ -155,7 +169,7 @@ fun FavoritesScreen(playerViewModel: PlayerViewModel) {
                         index = index,
                         isActive = currentSong?.id == song.id,
                         isPlaying = currentSong?.id == song.id && isPlaying,
-                        onClick = { playerViewModel.playSong(song, favorites) },
+                        onClick = { playerViewModel.playSong(song, favorites, PlaybackOrigin.FAVORITES) },
                         modifier = Modifier.padding(horizontal = 24.dp)
                     )
                 }

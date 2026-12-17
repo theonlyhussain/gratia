@@ -22,6 +22,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import com.gratia.music.ui.glass.GlassPreset
+import com.gratia.music.ui.glass.LocalLiquidGlassState
+import com.gratia.music.ui.glass.liquidGlassChrome
 
 /**
  * A standard edit affordance (pencil toggle) used across Gratia for editable surfaces.
@@ -32,13 +35,26 @@ fun GratiaEditAffordance(
     onToggle: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val glassState = LocalLiquidGlassState.current
+    val surfaceModifier = if (glassState.isActive) {
+        Modifier.liquidGlassChrome(
+            shape = CircleShape,
+            preset = GlassPreset.HEADER_CONTROL,
+            tintColor = Color.Black.copy(alpha = 0.25f),
+            useBackdropCapture = false,
+        )
+    } else {
+        Modifier
+            .clip(CircleShape)
+            .background(Color(0xFF1E1E24))
+    }
+
     IconButton(
         onClick = onToggle,
         modifier = modifier
             .padding(8.dp)
             .size(36.dp)
-            .clip(CircleShape)
-            .background(Color.Black.copy(alpha = 0.3f))
+            .then(surfaceModifier)
     ) {
         AnimatedContent(
             targetState = isEditing,

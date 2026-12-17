@@ -1,0 +1,5 @@
+- Rebuilt Library, Artist pages, and continuous mini-to-expanded player transitions
+- Overhauled 10-provider synced lyrics engine with word-level fallback and refined inactive line focus blur
+- Added reliable background offline downloads, persistent custom playlist artwork, and photo picker support
+- Added optional Liquid Glass mode on Android 12+ plus redesigned Settings and clean onboarding
+- Faster instant tab switching, smoother scrolling, and playback stability fixes

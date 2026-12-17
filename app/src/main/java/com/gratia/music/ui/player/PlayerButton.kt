@@ -8,6 +8,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -22,6 +23,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.gratia.music.ui.components.GratiaIcon
+import com.gratia.music.ui.glass.GlassPreset
+import com.gratia.music.ui.glass.LocalLiquidGlassState
+import com.gratia.music.ui.glass.liquidGlassChrome
 import com.gratia.music.ui.theme.GratiaTheme
 
 import kotlinx.coroutines.launch
@@ -51,7 +55,9 @@ fun PlayerButton(
     iconSize: Dp = GratiaTheme.icons.normal,
     tint: Color = Color.White,
     enabled: Boolean = true,
-    haptic: Boolean = true
+    haptic: Boolean = true,
+    useGlassPill: Boolean = false,
+    isGlassSelected: Boolean = false,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
@@ -78,10 +84,21 @@ fun PlayerButton(
     )
 
     val alpha = if (enabled) 1f else 0.3f
+    val glassState = LocalLiquidGlassState.current
+    val glassPillModifier = if (useGlassPill && glassState.isActive) {
+        Modifier.liquidGlassChrome(
+            shape = CircleShape,
+            preset = GlassPreset.PLAYER_CONTROL,
+            tintColor = if (isGlassSelected) Color.White.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.10f),
+        )
+    } else {
+        Modifier
+    }
 
     Box(
         modifier = modifier
             .size(size.coerceAtLeast(48.dp)) // Accessibility: 48dp minimum
+            .then(glassPillModifier)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale

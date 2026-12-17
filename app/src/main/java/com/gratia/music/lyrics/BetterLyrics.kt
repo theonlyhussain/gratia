@@ -2,63 +2,107 @@ package com.gratia.music.lyrics
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
 /**
- * Word-timed lyrics from BetterLyrics — the backend behind the YouTube Music
- * browser extension of the same name.
- *
- * One key-less call keyed on title, artist and duration, answering with Apple
- * Music's own TTML. That combination is why it leads the chain: no track-id
- * lookup, no token to scrape, no login, and the timing is per-syllable.
- *
- * Note this is the extension's original host. The project's newer Cloudflare
- * API puts the same endpoint behind a Turnstile challenge, which a native
- * client has no way to answer.
+ * Priority 3: **BetterLyrics** — word/syllable Apple TTML hosted at `lyrics-api.boidu.dev/getLyrics`.
+ * Adapted from BitChord (`BetterLyrics.kt`, GNU GPL-3.0).
  */
-object BetterLyrics : LyricsProvider {
+class BetterLyricsProvider(
+    private val endpoint: String = DEFAULT_ENDPOINT,
+    private val httpFetch: (suspend (String) -> LyricsHttpResponse)? = null,
+) : LyricsProvider {
 
-    override val name = "BetterLyrics"
-
-    private const val BASE = "https://lyrics-api.boidu.dev/getLyrics"
+    override val id: String = LyricsSource.BETTER_LYRICS.id
+    override val name: String = LyricsSource.BETTER_LYRICS.label
 
     override suspend fun fetchLyrics(
         title: String,
         artist: String,
         album: String?,
         durationMs: Long?,
-        videoId: String?
-    ): LyricsResult? = withContext(Dispatchers.IO) {
-        val url = BASE.toHttpUrl().newBuilder()
-            .addQueryParameter("s", title)
-            .addQueryParameter("a", artist)
+        videoId: String?,
+    ): LyricsResult? = fetchDetailed(
+        LyricsFetchRequest(
+            title = title,
+            artist = artist,
+            album = album,
+            durationMs = durationMs,
+            videoId = videoId,
+        )
+    ).result
+
+    override suspend fun fetchDetailed(request: LyricsFetchRequest): LyricsFetchOutcome = withContext(Dispatchers.IO) {
+        val url = endpoint.toHttpUrl().newBuilder()
+            .addQueryParameter("s", request.searchTitle)
+            .addQueryParameter("a", request.searchArtist)
             .apply {
-                val seconds = (durationMs ?: 0L) / 1000
-                if (seconds > 0) addQueryParameter("d", seconds.toString())
-                if (!album.isNullOrBlank()) addQueryParameter("al", album)
+                val seconds = (request.durationMs ?: 0L) / 1000L
+                if (seconds > 0L) addQueryParameter("d", seconds.toString())
+                if (!request.album.isNullOrBlank()) addQueryParameter("al", request.album)
             }
             .build()
+            .toString()
 
-        val body = lyricsGet(url.toString()) ?: return@withContext null
-        val ttml = runCatching {
-            (lyricsJson.parseToJsonElement(body) as? JsonObject)
-                ?.get("ttml")?.jsonPrimitive?.contentOrNull
-        }.getOrNull() ?: return@withContext null
+        val resp = httpFetch?.invoke(url) ?: LyricsHttp.getDetailed(url, accept = "application/json")
+        val body = resp.body
+            ?: return@withContext LyricsFetchOutcome(
+                httpStatus = resp.statusCode,
+                skipped = resp.skippedReason != null,
+                rejectionReason = resp.skippedReason ?: resp.errorReason ?: "HTTP_${resp.statusCode}",
+            )
 
-        val lines = TtmlLyrics.parse(ttml).takeIf { it.isNotEmpty() } ?: return@withContext null
-        
-        val isSyllable = lines.any { it.isWordSynced }
-        val text = if (isSyllable) lines.toEnhancedLrc() else lines.toLrc()
+        val parsed = ProviderLyrics.parseTimed(
+            raw = body,
+            expectedDurationMs = request.durationMs,
+        ) ?: return@withContext LyricsFetchOutcome(
+            httpStatus = resp.statusCode,
+            rejectionReason = "UNPARSEABLE_OR_PLAIN_OR_INVALID",
+        )
 
-        LyricsResult(
-            text = text,
-            syncLevel = if (isSyllable) SyncLevel.SYLLABLE else SyncLevel.LINE,
-            providerName = name,
-            matchConfidence = 90, // BetterLyrics considers duration internally
-            durationDifferenceMs = 0L 
+        LyricsFetchOutcome(
+            result = LyricsResult(
+                text = parsed.canonicalText,
+                syncLevel = parsed.syncLevel,
+                providerName = name,
+                matchConfidence = 90,
+                durationDifferenceMs = 0L,
+                sourceId = id,
+                timingTypeLabel = when (parsed.syncLevel) {
+                    SyncLevel.SYLLABLE -> "syllable"
+                    SyncLevel.WORD -> "word"
+                    SyncLevel.LINE -> "line"
+                    SyncLevel.UNSYNCED -> "plain"
+                },
+                matchedTitle = request.searchTitle,
+                matchedArtist = request.searchArtist,
+                matchedDurationMs = request.durationMs,
+                matchedIsrc = request.isrc,
+                matchedVideoId = request.videoId,
+            ),
+            httpStatus = resp.statusCode,
         )
     }
+
+    companion object {
+        const val DEFAULT_ENDPOINT = "https://lyrics-api.boidu.dev/getLyrics"
+    }
+}
+
+/** Singleton preserved for backwards compatibility with callers referencing `BetterLyrics`. */
+object BetterLyrics : LyricsProvider {
+    private val delegate = BetterLyricsProvider()
+    override val id: String = delegate.id
+    override val name: String = delegate.name
+
+    override suspend fun fetchLyrics(
+        title: String,
+        artist: String,
+        album: String?,
+        durationMs: Long?,
+        videoId: String?,
+    ): LyricsResult? = delegate.fetchLyrics(title, artist, album, durationMs, videoId)
+
+    override suspend fun fetchDetailed(request: LyricsFetchRequest): LyricsFetchOutcome =
+        delegate.fetchDetailed(request)
 }

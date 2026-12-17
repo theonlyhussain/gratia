@@ -46,7 +46,9 @@ fun SecondaryActionRow(
                 isLyricsActive -> Color.White
                 hasLyrics -> Color.White.copy(alpha = 0.6f)
                 else -> Color.White.copy(alpha = 0.2f)
-            }
+            },
+            useGlassPill = true,
+            isGlassSelected = isLyricsActive,
         )
 
         // Device Selector (MediaRouter)
@@ -63,7 +65,9 @@ fun SecondaryActionRow(
             contentDescription = "Queue",
             size = 48.dp,
             iconSize = 24.dp,
-            tint = if (isQueueActive) Color.White else Color.White.copy(alpha = 0.6f)
+            tint = if (isQueueActive) Color.White else Color.White.copy(alpha = 0.6f),
+            useGlassPill = true,
+            isGlassSelected = isQueueActive,
         )
     }
 }

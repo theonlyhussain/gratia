@@ -49,31 +49,28 @@ object SimpMusicLyrics : LyricsProvider {
 
         val durationDiff = abs((track.duration ?: 0) - seconds) * 1000L
 
-        // Word timing first; a line-synced answer from here is no better
-        // than LRCLIB's, but it is still better than nothing.
         val wordLines = track.richSyncLyrics?.takeIf { it.isNotBlank() }
             ?.let { EnhancedLrc.parse(it) }
-            ?.takeIf { it.isNotEmpty() }
-            
+            ?.takeIf { LyricsValidator.validateLines(it, durationMs) }
+
         if (wordLines != null) {
-            val text = wordLines.toEnhancedLrc()
+            val cleanText = wordLines.filter { !it.isGap }.toEnhancedLrc().ifBlank { return@withContext null }
             return@withContext LyricsResult(
-                text = text,
+                text = cleanText,
                 syncLevel = SyncLevel.WORD,
                 providerName = name,
-                matchConfidence = 95, // High because it's a videoId match!
+                matchConfidence = 95,
                 durationDifferenceMs = durationDiff
             )
         }
-        
+
         val lineLines = track.syncedLyrics?.takeIf { it.isNotBlank() }
             ?.let { LrcLib.parseLrc(it) }
-            ?.takeIf { it.isNotEmpty() }
-            
+            ?.takeIf { LyricsValidator.validateLines(it, durationMs) }
+
         if (lineLines != null) {
-            val text = lineLines.toLrc()
             return@withContext LyricsResult(
-                text = text,
+                text = lineLines.filter { !it.isGap }.toLrc().ifBlank { track.syncedLyrics.orEmpty() },
                 syncLevel = SyncLevel.LINE,
                 providerName = name,
                 matchConfidence = 95,

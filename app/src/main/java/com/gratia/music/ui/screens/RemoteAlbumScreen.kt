@@ -1,64 +1,97 @@
 package com.gratia.music.ui.screens
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.QueueMusic
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Shuffle
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
-import coil.request.ImageRequest
 import com.gratia.music.GratiaApp
 import com.gratia.music.data.model.SongEntity
+import com.gratia.music.data.repository.SavedAlbumRepository
+import com.gratia.music.player.PlaybackOrigin
 import com.gratia.music.player.PlayerViewModel
 import com.gratia.music.provider.RemoteAlbum
 import com.gratia.music.provider.RemoteTrackMapper
-import com.gratia.music.ui.components.GratiaLoadingState
+import com.gratia.music.ui.LocalBottomPadding
+import com.gratia.music.ui.components.AddToPlaylistSheet
+import com.gratia.music.ui.components.CollectionDetailActions
+import com.gratia.music.ui.components.CollectionDetailHeader
+import com.gratia.music.ui.components.CollectionHeaderButton
+import com.gratia.music.ui.components.CollectionDetailHero
+import com.gratia.music.ui.components.CollectionTrackRow
+import com.gratia.music.ui.components.DetailPageSkeleton
 import com.gratia.music.ui.components.GratiaText
 import com.gratia.music.ui.components.SongMenuSheet
-import com.gratia.music.ui.components.SongRow
-import com.gratia.music.ui.components.bounceClick
 import com.gratia.music.ui.theme.GratiaTheme
-import com.gratia.music.ui.theme.Inter
-import com.gratia.music.ui.theme.SpaceGrotesk
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-@OptIn(ExperimentalMaterial3Api::class)
+/**
+ * A remote album, drawn as the same collection page as the offline album.
+ *
+ * The page is the local album screen's layout: back control, centered square
+ * sleeve, title, artist, Play (and Shuffle), then the track list. Only the
+ * track rows differ — a remote track is streamed from the catalogue, so it has
+ * no per-row artwork here ([CollectionTrackRow] decides that from the track's
+ * origin). The sleeve itself is the album's own cover and is never replaced by
+ * a track's thumbnail.
+ */
 @Composable
 fun RemoteAlbumScreen(
     browseId: String,
     playerViewModel: PlayerViewModel,
     onBack: () -> Unit,
-    onNavigateToArtist: (String) -> Unit = {}
+    onNavigateToArtist: (String) -> Unit = {},
+    /** Display title known from the point of navigation, shown before the fetch answers. */
+    knownTitle: String? = null,
 ) {
-    val context = LocalContext.current
     var album by remember { mutableStateOf<RemoteAlbum?>(null) }
     var isLoading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var selectedSongForMenu by remember { mutableStateOf<SongEntity?>(null) }
+    var showAddToPlaylistFor by remember { mutableStateOf<SongEntity?>(null) }
+
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val settingsDataStore = remember { com.gratia.music.data.SettingsDataStore(context) }
+    val onlineDataEnabled by settingsDataStore.onlineDataEnabledFlow.collectAsState(initial = true)
+    val isOnline by com.gratia.music.data.network.NetworkMonitor.isOnline.collectAsState()
 
     val currentSong by playerViewModel.currentSong.collectAsState()
     val isPlaying by playerViewModel.isPlaying.collectAsState()
     val favoriteSongIds by playerViewModel.favoriteSongIds.collectAsState()
 
-    LaunchedEffect(browseId) {
+    LaunchedEffect(browseId, isOnline, onlineDataEnabled) {
+        if (com.gratia.music.data.local.LocalAudioAvailability.isEffectiveOffline(isOnline, onlineDataEnabled)) {
+            if (album == null) {
+                error = if (!onlineDataEnabled) "Online data is disabled." else "You're offline. Connect to view this album."
+            }
+            isLoading = false
+            return@LaunchedEffect
+        }
         isLoading = true
         error = null
         try {
@@ -66,7 +99,9 @@ fun RemoteAlbumScreen(
                 GratiaApp.instance.providerManager.youtubeMusicProvider.getAlbum(browseId)
             }
             if (res != null) {
-                album = res
+                // Same merge rule as the artist page: a partial album response
+                // keeps the fields it did not supply rather than blanking them.
+                album = com.gratia.music.provider.RemoteDetailMerge.mergeAlbum(album, res)
             } else {
                 error = "Couldn't load album details."
             }
@@ -77,203 +112,197 @@ fun RemoteAlbumScreen(
         }
     }
 
+    // Saved state, read from the same table the Library's Albums list reads.
+    val savedAlbumRepo = remember {
+        SavedAlbumRepository(GratiaApp.instance.database.savedAlbumDao())
+    }
+    val isAlbumSaved by remember(browseId) { savedAlbumRepo.isSavedFlow(browseId) }
+        .collectAsState(initial = false)
+    val saveScope = rememberCoroutineScope()
+
     selectedSongForMenu?.let { song ->
-        val isFav = favoriteSongIds.contains(song.id)
+        val librarySongIds by playerViewModel.librarySongIds.collectAsState()
+        val snackbarHostState = com.gratia.music.ui.LocalSnackbarHostState.current
+        val showAdd = song.id !in librarySongIds && !song.isDownloaded && !song.isFavorite
         SongMenuSheet(
             song = song,
-            isFavorite = isFav,
+            isFavorite = favoriteSongIds.contains(song.id),
             onDismiss = { selectedSongForMenu = null },
             onPlayNext = { playerViewModel.playNext(song) },
             onAddToQueue = { playerViewModel.addToQueue(song) },
-            onToggleLike = { playerViewModel.toggleFavorite(song) }
+            onToggleLike = { playerViewModel.toggleFavorite(song) },
+            onAddToPlaylist = {
+                selectedSongForMenu = null
+                showAddToPlaylistFor = song
+            },
+            downloadState = playerViewModel.downloadStateFor(song),
+            onDownload = { playerViewModel.downloadSong(song) },
+            onRemoveDownload = { playerViewModel.removeDownload(song) },
+            onAddToLibrary = if (showAdd) {
+                {
+                    playerViewModel.addToLibrary(song)
+                    saveScope.launch { snackbarHostState.showSnackbar("Added '${song.title}' to Library") }
+                }
+            } else null,
+            // Useful from an album page; "Go to album" would be circular.
+            onGoToArtist = song.providerArtistId?.takeIf { it.isNotBlank() }?.let { id ->
+                { selectedSongForMenu = null; onNavigateToArtist(id) }
+            }
         )
     }
 
-    Scaffold(
-        containerColor = GratiaTheme.colors.background,
-        topBar = {
-            TopAppBar(
-                title = { },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back",
-                            tint = GratiaTheme.colors.textPrimary
-                        )
+    showAddToPlaylistFor?.let { song ->
+        AddToPlaylistSheet(
+            song = song,
+            onDismiss = { showAddToPlaylistFor = null }
+        )
+    }
+
+    val currentAlbum = album
+    val trackEntities = remember(currentAlbum) {
+        val albumArt = currentAlbum?.artworkUrl
+        val albumTitle = currentAlbum?.title
+        val albumId = currentAlbum?.id
+        currentAlbum?.tracks?.map { track ->
+            val entity = RemoteTrackMapper.toSongEntity(track)
+            entity.copy(
+                album = entity.album ?: albumTitle,
+                providerAlbumId = entity.providerAlbumId ?: albumId,
+                artworkUrl = entity.artworkUrl ?: albumArt,
+                coverArtPath = entity.coverArtPath ?: albumArt
+            )
+        } ?: emptyList()
+    }
+    val bottomInset = LocalBottomPadding.current
+    val artistName = currentAlbum?.artists?.joinToString(", ") { it.name }
+        ?.takeIf { it.isNotBlank() }
+    val artistId = currentAlbum?.artists?.firstOrNull()?.id
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(GratiaTheme.colors.background)
+    ) {
+        CollectionDetailHeader(onBack = onBack) {
+            CollectionHeaderButton(
+                icon = if (isAlbumSaved) Icons.Default.Check else Icons.Default.Add,
+                contentDescription = if (isAlbumSaved) "Saved" else "Save album",
+                onClick = {
+                    val loaded = currentAlbum ?: return@CollectionHeaderButton
+                    saveScope.launch {
+                        if (isAlbumSaved) {
+                            savedAlbumRepo.unsave(browseId)
+                        } else {
+                            savedAlbumRepo.save(
+                                remoteId = browseId,
+                                title = loaded.title,
+                                artistName = loaded.artists.firstOrNull()?.name,
+                                artistId = artistId,
+                                artworkUrl = loaded.artworkUrl,
+                                year = loaded.year,
+                            )
+                        }
                     }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
+                }
             )
         }
-    ) { padding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-        ) {
-            when {
-                isLoading -> {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        GratiaLoadingState(message = "Loading album...")
-                    }
-                }
-                error != null || album == null -> {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            GratiaText(
-                                text = error ?: "Album not found",
-                                style = GratiaTheme.typography.body,
-                                color = GratiaTheme.colors.textSecondary
-                            )
-                            Spacer(Modifier.height(16.dp))
-                            Button(
-                                onClick = onBack,
-                                colors = ButtonDefaults.buttonColors(containerColor = GratiaTheme.colors.accent)
-                            ) {
-                                Text("Go Back", color = Color.White)
-                            }
+
+        when {
+            isLoading -> {
+                // Skeleton, not a spinner: the title the listener tapped is
+                // already known, and the skeleton's geometry matches the real
+                // page so nothing jumps when the data lands.
+                DetailPageSkeleton(knownTitle = knownTitle)
+            }
+
+            error != null || currentAlbum == null -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        GratiaText(
+                            text = error ?: "Album not found",
+                            style = GratiaTheme.typography.body,
+                            color = GratiaTheme.colors.textSecondary
+                        )
+                        Spacer(Modifier.height(16.dp))
+                        Button(
+                            onClick = onBack,
+                            colors = ButtonDefaults.buttonColors(containerColor = GratiaTheme.colors.accent)
+                        ) {
+                            Text("Go Back", color = Color.White)
                         }
                     }
                 }
-                else -> {
-                    val currentAlbum = album!!
-                    val trackEntities = remember(currentAlbum) {
-                        currentAlbum.tracks.map { RemoteTrackMapper.toSongEntity(it) }
+            }
+
+            else -> {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        top = GratiaTheme.spacing.small,
+                        bottom = bottomInset + GratiaTheme.spacing.heroLarge
+                    )
+                ) {
+                    item(key = "hero") {
+                        CollectionDetailHero(
+                            artwork = currentAlbum.artworkUrl,
+                            title = currentAlbum.title,
+                            subtitle = artistName,
+                            meta = albumInfoLine(currentAlbum),
+                            onSubtitleClick = artistId
+                                ?.takeIf { it.isNotBlank() }
+                                ?.let { id -> { onNavigateToArtist(id) } },
+                        )
                     }
-                    val bottomInset = com.gratia.music.ui.LocalBottomPadding.current
 
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(bottom = bottomInset + GratiaTheme.spacing.heroLarge)
-                    ) {
-                        // Album Header
-                        item {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 24.dp, vertical = 8.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                AsyncImage(
-                                    model = ImageRequest.Builder(context)
-                                        .data(currentAlbum.artworkUrl)
-                                        .crossfade(true)
-                                        .build(),
-                                    contentDescription = currentAlbum.title,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .size(200.dp)
-                                        .clip(RoundedCornerShape(16.dp))
-                                        .background(GratiaTheme.colors.surface)
-                                )
-
-                                Spacer(Modifier.height(16.dp))
-
-                                Text(
-                                    text = currentAlbum.title,
-                                    fontFamily = SpaceGrotesk,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 24.sp,
-                                    color = GratiaTheme.colors.textPrimary,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                                )
-
-                                Spacer(Modifier.height(6.dp))
-
-                                val artistName = currentAlbum.artists.joinToString(", ") { it.name }.ifEmpty { "YouTube Music" }
-                                Text(
-                                    text = artistName,
-                                    fontFamily = Inter,
-                                    fontWeight = FontWeight.Medium,
-                                    fontSize = 16.sp,
-                                    color = GratiaTheme.colors.accent,
-                                    modifier = Modifier.bounceClick {
-                                        val artistId = currentAlbum.artists.firstOrNull()?.id
-                                        if (!artistId.isNullOrBlank()) {
-                                            onNavigateToArtist(artistId)
-                                        }
-                                    }
-                                )
-
-                                val infoLine = listOfNotNull(
-                                    currentAlbum.year,
-                                    currentAlbum.trackCount?.let { "$it tracks" },
-                                    currentAlbum.durationText
-                                ).joinToString(" • ")
-
-                                if (infoLine.isNotEmpty()) {
-                                    Spacer(Modifier.height(4.dp))
-                                    Text(
-                                        text = infoLine,
-                                        fontFamily = Inter,
-                                        fontSize = 13.sp,
-                                        color = GratiaTheme.colors.textSecondary
+                    item(key = "actions") {
+                        Spacer(Modifier.height(GratiaTheme.spacing.mediumLarge))
+                        CollectionDetailActions(
+                            onPlay = {
+                                trackEntities.firstOrNull()?.let {
+                                    playerViewModel.playSong(it, trackEntities, PlaybackOrigin.ALBUM)
+                                }
+                            },
+                            onShuffle = if (trackEntities.isNotEmpty()) {
+                                {
+                                    val shuffled = trackEntities.shuffled()
+                                    playerViewModel.playSong(
+                                        shuffled.first(),
+                                        shuffled,
+                                        PlaybackOrigin.ALBUM,
                                     )
                                 }
+                            } else null,
+                        )
+                        Spacer(Modifier.height(GratiaTheme.spacing.mediumSmall))
+                    }
 
-                                Spacer(Modifier.height(20.dp))
-
-                                // Play & Shuffle Action Buttons
-                                if (trackEntities.isNotEmpty()) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                    ) {
-                                        Button(
-                                            onClick = {
-                                                playerViewModel.playSong(trackEntities.first(), trackEntities)
-                                            },
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .height(48.dp),
-                                            shape = RoundedCornerShape(12.dp),
-                                            colors = ButtonDefaults.buttonColors(containerColor = GratiaTheme.colors.accent)
-                                        ) {
-                                            Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White)
-                                            Spacer(Modifier.width(8.dp))
-                                            Text("Play", color = Color.White, fontWeight = FontWeight.SemiBold)
-                                        }
-
-                                        OutlinedButton(
-                                            onClick = {
-                                                val shuffled = trackEntities.shuffled()
-                                                playerViewModel.playSong(shuffled.first(), shuffled)
-                                            },
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .height(48.dp),
-                                            shape = RoundedCornerShape(12.dp),
-                                            colors = ButtonDefaults.outlinedButtonColors(contentColor = GratiaTheme.colors.textPrimary)
-                                        ) {
-                                            Icon(Icons.Default.Shuffle, contentDescription = null, tint = GratiaTheme.colors.textPrimary)
-                                            Spacer(Modifier.width(8.dp))
-                                            Text("Shuffle", color = GratiaTheme.colors.textPrimary, fontWeight = FontWeight.SemiBold)
-                                        }
-                                    }
-                                }
-
-                                Spacer(Modifier.height(16.dp))
-                            }
-                        }
-
-                        // Tracks
-                        itemsIndexed(trackEntities, key = { _, s -> s.id }) { index, song ->
-                            SongRow(
-                                song = song,
-                                index = index,
-                                isActive = currentSong?.id == song.id,
-                                isPlaying = currentSong?.id == song.id && isPlaying,
-                                onClick = { playerViewModel.playSong(song, trackEntities) },
-                                onMoreClick = { selectedSongForMenu = song },
-                                modifier = Modifier.padding(horizontal = 8.dp)
-                            )
-                        }
+                    itemsIndexed(trackEntities, key = { _, s -> s.id }) { index, song ->
+                        CollectionTrackRow(
+                            song = song,
+                            index = index,
+                            isActive = currentSong?.id == song.id,
+                            isPlaying = currentSong?.id == song.id && isPlaying,
+                            onClick = {
+                                playerViewModel.playSong(
+                                    song,
+                                    trackEntities,
+                                    PlaybackOrigin.ALBUM,
+                                )
+                            },
+                            onMoreClick = { selectedSongForMenu = song },
+                            modifier = Modifier.padding(horizontal = GratiaTheme.spacing.small)
+                        )
                     }
                 }
             }
         }
     }
 }
+
+/** "2024 • 12 tracks • 44 min" from whichever fields the album actually carries. */
+private fun albumInfoLine(album: RemoteAlbum): String? =
+    listOfNotNull(
+        album.year,
+        album.trackCount?.let { "$it track${if (it == 1) "" else "s"}" },
+        album.durationText,
+    ).joinToString(" • ").takeIf { it.isNotBlank() }

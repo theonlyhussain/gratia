@@ -8,22 +8,25 @@ import androidx.core.content.ContextCompat
 
 object PermissionManager {
 
-    fun getRequiredPermissions(): List<String> {
-        val permissions = mutableListOf<String>()
-        
+    /**
+     * Gratia starts online-first without blocking onboarding behind runtime permissions.
+     * Local music scanning, Bluetooth device names, and download notifications request their
+     * permissions lazily when those specific features are opened.
+     */
+    fun getRequiredPermissions(): List<String> = emptyList()
+
+    fun localAudioPermission(): String =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            permissions.add(Manifest.permission.READ_MEDIA_AUDIO)
-            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+            Manifest.permission.READ_MEDIA_AUDIO
         } else {
-            permissions.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            Manifest.permission.READ_EXTERNAL_STORAGE
         }
-        
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            permissions.add(Manifest.permission.BLUETOOTH_CONNECT)
-        }
-        
-        return permissions
-    }
+
+    fun bluetoothConnectPermission(): String? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Manifest.permission.BLUETOOTH_CONNECT else null
+
+    fun notificationsPermission(): String? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) Manifest.permission.POST_NOTIFICATIONS else null
 
     fun isPermissionGranted(context: Context, permission: String): Boolean {
         return ContextCompat.checkSelfPermission(

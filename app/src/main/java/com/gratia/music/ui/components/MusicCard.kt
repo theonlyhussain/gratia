@@ -30,20 +30,21 @@ fun MusicCard(
     song: SongEntity,
     isActive: Boolean,
     isPlaying: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    downloadState: com.gratia.music.download.DownloadState? = null,
+    onDownloadClick: (() -> Unit)? = null,
+    onInspectDownload: (() -> Unit)? = null,
 ) {
     Column(
         modifier = Modifier
             .width(148.dp)
-            .clickable(
-                interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
-                indication = null, // Custom scale animation should be applied for press feedback ideally
-                onClick = onClick
-            )
+            .bounceClick(onClick = onClick)
     ) {
         // Cover art
         CoverArtImage(
             coverArtPath = song.coverArtPath,
+            fallbackUrl = song.artworkUrl,
+            coverSource = song.coverSource,
             title = song.title,
             artist = song.artist,
             size = 148.dp,
@@ -54,20 +55,35 @@ fun MusicCard(
 
         Spacer(Modifier.height(8.dp))
 
-        Text(
-            song.title,
-            style = GratiaTheme.typography.body,
-            fontWeight = FontWeight.Medium,
-            color = if (isActive) GratiaTheme.colors.accent else GratiaTheme.colors.textPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-        Text(
-            song.artist,
-            style = GratiaTheme.typography.caption,
-            color = GratiaTheme.colors.textSecondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    song.title,
+                    style = GratiaTheme.typography.body,
+                    fontWeight = FontWeight.Medium,
+                    color = if (isActive) GratiaTheme.colors.accent else GratiaTheme.colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    song.artist,
+                    style = GratiaTheme.typography.caption,
+                    color = GratiaTheme.colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (downloadState != null && onDownloadClick != null && onInspectDownload != null) {
+                SongDownloadIndicator(
+                    songTitle = song.title,
+                    downloadState = downloadState,
+                    onDownload = onDownloadClick,
+                    onInspectProgress = onInspectDownload,
+                )
+            }
+        }
     }
 }

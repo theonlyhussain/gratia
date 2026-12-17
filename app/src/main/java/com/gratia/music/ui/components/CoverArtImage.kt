@@ -1,27 +1,32 @@
 package com.gratia.music.ui.components
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.SubcomposeAsyncImage
-import coil.request.ImageRequest
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.ui.platform.LocalContext
-import java.io.File
+import coil.compose.AsyncImage
+import com.gratia.music.ui.theme.GratiaTheme
 
 /**
  * Reusable cover art image composable.
- * Shows the actual cover image from coverArtPath via Coil, or falls back
- * to CoverArtFallback gradient with initials.
+ * Renders cover art via lightweight [AsyncImage] (without nested SubcomposeLayout
+ * overhead in scrolling lists) with fallback to [CoverArtFallback] initials on error or missing URL.
  */
 @Composable
 fun CoverArtImage(
@@ -31,27 +36,47 @@ fun CoverArtImage(
     size: Dp = 48.dp,
     cornerRadius: Dp = 8.dp,
     fontSize: TextUnit = 16.sp,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    fallbackUrl: String? = null,
+    coverSource: String? = null,
 ) {
-    val isHttpUrl = coverArtPath?.startsWith("http") == true
-    val isLocalFile = !coverArtPath.isNullOrBlank() && !isHttpUrl && File(coverArtPath).exists()
+    val sizePx = with(LocalDensity.current) { size.roundToPx() }
+    val artRequest = rememberArtworkRequest(
+        coverArtPath = coverArtPath,
+        sizePx = sizePx,
+        fallbackUrl = fallbackUrl,
+        coverSource = coverSource,
+    )
 
-    if (isHttpUrl || isLocalFile) {
-        val modelData = if (isHttpUrl) coverArtPath else File(coverArtPath!!)
-        SubcomposeAsyncImage(
-            model = ImageRequest.Builder(LocalContext.current)
-                .data(modelData)
-                .crossfade(300)
-                .build(),
-            contentDescription = "$title cover art",
-            contentScale = ContentScale.Crop,
-            loading = {
-                Box(modifier = Modifier.fillMaxSize().background(shimmerBrush()))
-            },
+    if (artRequest != null) {
+        var failed by remember(artRequest) { mutableStateOf(false) }
+        val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
+        Box(
             modifier = modifier
                 .size(size)
-                .clip(RoundedCornerShape(cornerRadius))
-        )
+                .clip(shape)
+                .background(GratiaTheme.colors.surface)
+                .semantics { contentDescription = "$title cover art" }
+        ) {
+            if (failed) {
+                CoverArtFallback(
+                    title = title,
+                    artist = artist,
+                    size = size,
+                    cornerRadius = cornerRadius,
+                    fontSize = fontSize,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                AsyncImage(
+                    model = artRequest,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    onError = { failed = true },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
     } else {
         CoverArtFallback(
             title = title,

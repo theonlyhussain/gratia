@@ -1,155 +1,309 @@
 package com.gratia.music.lyrics
 
-import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.json.JSONArray
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
+import kotlin.math.abs
 
-class LRCLIBProvider : LyricsProvider {
-    override val name = "LRCLIB"
-    private val TAG = "LRCLIBProvider"
+/**
+ * Priority 10 (FINAL timed fallback): **LRCLIB** — community line-synced LRC database
+ * at `https://lrclib.net/api/get` -> `https://lrclib.net/api/search`.
+ *
+ * Strict compliance guarantees:
+ *  - Accepts ONLY valid line-synced `syncedLyrics` for the timed-lyrics fallback chain.
+ *  - NEVER accepts `plainLyrics` as a valid timed result.
+ *  - Sends Gratia User-Agent with version & GitHub project URL and honours HTTP `429 Retry-After`
+ *    via [LyricsHttp].
+ */
+class LRCLIBProvider(
+    private val baseUrl: String = DEFAULT_BASE_URL,
+    private val httpGet: (suspend (String) -> String?)? = null,
+) : LyricsProvider {
+
+    override val id: String = LyricsSource.LRCLIB.id
+    override val name: String = PROVIDER_NAME
 
     override suspend fun fetchLyrics(
         title: String,
         artist: String,
         album: String?,
         durationMs: Long?,
-        videoId: String?
-    ): LyricsResult? {
-        // Fallback cascade logic according to spec:
-        // 1. Artist + Title + Duration (LRCLIB API prefers this order actually, but the query params don't care)
-        // Let's use the explicit cascade:
-        // 1. Artist + Title + Duration (and album if present)
-        var result = tryFetch(title, artist, album, durationMs)
-        if (result != null) return result
+        videoId: String?,
+    ): LyricsResult? = fetchDetailed(
+        LyricsFetchRequest(
+            title = title,
+            artist = artist,
+            album = album,
+            durationMs = durationMs,
+            videoId = videoId,
+        )
+    ).result
 
-        Log.d(TAG, "Search 1 failed. Retrying with Artist + Title + Duration (no album).")
-        result = tryFetch(title, artist, null, durationMs)
-        if (result != null) return result
+    override suspend fun fetchDetailed(request: LyricsFetchRequest): LyricsFetchOutcome = withContext(Dispatchers.IO) {
+        val fetcher = resolveFetcher()
+        val queryTitle = request.searchTitle
+        val queryArtist = request.searchArtist
+        val queryAlbum = request.album?.takeIf { it.isNotBlank() }
 
-        Log.d(TAG, "Search 2 failed. Retrying with Title + Artist (flipped) + Duration.")
-        result = tryFetch(artist, title, null, durationMs)
-        if (result != null) return result
+        val getOutcome = tryGetEndpoint(
+            expectedTitle = request.title,
+            expectedArtist = request.artist,
+            expectedAlbum = request.album,
+            expectedDurationMs = request.durationMs,
+            queryTitle = queryTitle,
+            queryArtist = queryArtist,
+            queryAlbum = queryAlbum,
+            fetcher = fetcher,
+        )
+        if (getOutcome.result != null) {
+            return@withContext getOutcome.copy(
+                result = getOutcome.result.copy(
+                    matchedIsrc = request.isrc,
+                    matchedVideoId = request.videoId,
+                )
+            )
+        }
+        // Respect rate-limit cooldown immediately without piling on /api/search.
+        if (getOutcome.httpStatus == 429) {
+            return@withContext getOutcome
+        }
 
-        Log.d(TAG, "Search 3 failed. Retrying with just Title.")
-        result = tryFetch(title, "", null, null)
-        if (result != null) return result
-
-        Log.d(TAG, "Search 4 failed. Falling back to /api/search endpoint.")
-        result = trySearchEndpoint(title, artist)
-        return result
+        val searchOutcome = trySearchEndpoint(
+            expectedTitle = request.title,
+            expectedArtist = request.artist,
+            expectedAlbum = request.album,
+            expectedDurationMs = request.durationMs,
+            queryTitle = queryTitle,
+            queryArtist = queryArtist,
+            fetcher = fetcher,
+        )
+        if (searchOutcome.result != null) {
+            return@withContext searchOutcome.copy(
+                result = searchOutcome.result.copy(
+                    matchedIsrc = request.isrc,
+                    matchedVideoId = request.videoId,
+                )
+            )
+        }
+        searchOutcome
     }
 
-    private fun cleanTitle(title: String): String {
-        return title
-            .replace(Regex("\\(feat\\..*?\\)", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\[feat\\..*?\\]", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\(ft\\..*?\\)", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\[ft\\..*?\\]", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\(with .*?\\)", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("-.*Radio Edit.*", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("-.*Remaster.*", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\(.*?Remaster.*?\\)", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\[.*?Remaster.*?\\]", RegexOption.IGNORE_CASE), "")
-            .trim()
-    }
-
-    private suspend fun tryFetch(title: String, artist: String, album: String?, durationMs: Long?): LyricsResult? = withContext(Dispatchers.IO) {
-        try {
-            val cleanT = cleanTitle(title)
-            val titleEncoded = URLEncoder.encode(cleanT, "UTF-8")
-            val artistEncoded = if (artist.isNotBlank()) URLEncoder.encode(artist, "UTF-8") else ""
-            var urlString = "https://lrclib.net/api/get?track_name=$titleEncoded"
-            
-            if (artistEncoded.isNotBlank()) {
-                urlString += "&artist_name=$artistEncoded"
-            }
-            if (!album.isNullOrBlank()) {
-                val albumEncoded = URLEncoder.encode(album, "UTF-8")
-                urlString += "&album_name=$albumEncoded"
-            }
-            if (durationMs != null && durationMs > 0) {
-                val durationSec = durationMs / 1000
-                urlString += "&duration=$durationSec"
-            }
-
-            Log.d(TAG, "Requesting: $urlString")
-            val url = URL(urlString)
-            val connection = url.openConnection() as HttpURLConnection
-            connection.requestMethod = "GET"
-            connection.setRequestProperty("User-Agent", "Gratia Music Player (https://github.com/theonlyhussain/gratia)")
-            connection.connectTimeout = 8000
-            connection.readTimeout = 8000
-
-            val responseCode = connection.responseCode
-            if (responseCode == 200) {
-                val response = connection.inputStream.bufferedReader().use { it.readText() }
-                val json = JSONObject(response)
-
-                val syncedLyrics = json.optString("syncedLyrics")
-                val plainLyrics = json.optString("plainLyrics")
-
-                if (syncedLyrics.isNotBlank()) {
-                    return@withContext LyricsResult(syncedLyrics, SyncLevel.LINE, name, 90, 0L)
-                } else if (plainLyrics.isNotBlank()) {
-                    return@withContext LyricsResult(plainLyrics, SyncLevel.UNSYNCED, name, 90, 0L)
+    private fun resolveFetcher(): suspend (String) -> LyricsHttpResponse {
+        val custom = httpGet
+        return if (custom != null) {
+            { url ->
+                val start = System.currentTimeMillis()
+                val body = runCatching { custom(url) }.getOrNull()
+                when {
+                    body == null -> LyricsHttpResponse(statusCode = 404, durationMs = System.currentTimeMillis() - start, errorReason = "MISS_OR_ERROR")
+                    body.isBlank() -> LyricsHttpResponse(statusCode = 200, durationMs = System.currentTimeMillis() - start, errorReason = "EMPTY_BODY")
+                    else -> LyricsHttpResponse(statusCode = 200, body = body, durationMs = System.currentTimeMillis() - start)
                 }
-            } else if (responseCode == 404) {
-                Log.d(TAG, "API returned 404 Not Found")
-                // Expected, we can just return null and let fallback continue
-            } else if (responseCode >= 500) {
-                Log.e(TAG, "API returned Server Error: $responseCode")
-                // Could throw to prevent fallback, but spec says "gracefully recover / never infinite retry"
-                // Returning null lets it try fallbacks, but realistically server error affects all queries.
+            }
+        } else {
+            { url -> LyricsHttp.getDetailed(url, accept = "application/json") }
+        }
+    }
+
+    private suspend fun tryGetEndpoint(
+        expectedTitle: String,
+        expectedArtist: String,
+        expectedAlbum: String?,
+        expectedDurationMs: Long?,
+        queryTitle: String,
+        queryArtist: String,
+        queryAlbum: String?,
+        fetcher: suspend (String) -> LyricsHttpResponse,
+    ): LyricsFetchOutcome {
+        if (queryTitle.isBlank()) return LyricsFetchOutcome(rejectionReason = "EMPTY_TITLE")
+        val url = "${normalizedBaseUrl()}api/get".toHttpUrl().newBuilder()
+            .addQueryParameter("track_name", queryTitle)
+            .apply {
+                if (queryArtist.isNotBlank()) addQueryParameter("artist_name", queryArtist)
+                if (!queryAlbum.isNullOrBlank()) addQueryParameter("album_name", queryAlbum)
+                if (expectedDurationMs != null && expectedDurationMs > 0L) {
+                    addQueryParameter("duration", (expectedDurationMs / 1000L).toString())
+                }
+            }
+            .build()
+            .toString()
+
+        val resp = fetcher(url)
+        val body = resp.body ?: return LyricsFetchOutcome(
+            httpStatus = resp.statusCode,
+            skipped = resp.skippedReason != null,
+            rejectionReason = resp.skippedReason ?: resp.errorReason ?: "HTTP_${resp.statusCode}",
+        )
+        val json = runCatching { JSONObject(body) }.getOrNull()
+            ?: return LyricsFetchOutcome(httpStatus = resp.statusCode, rejectionReason = "MALFORMED_JSON")
+
+        return evaluateCandidateJson(
+            json = json,
+            expectedTitle = expectedTitle,
+            expectedArtist = expectedArtist,
+            expectedAlbum = expectedAlbum,
+            expectedDurationMs = expectedDurationMs,
+            requireFieldValidation = false,
+            httpStatus = resp.statusCode,
+        )
+    }
+
+    private suspend fun trySearchEndpoint(
+        expectedTitle: String,
+        expectedArtist: String,
+        expectedAlbum: String?,
+        expectedDurationMs: Long?,
+        queryTitle: String,
+        queryArtist: String,
+        fetcher: suspend (String) -> LyricsHttpResponse,
+    ): LyricsFetchOutcome {
+        if (queryTitle.isBlank()) return LyricsFetchOutcome(rejectionReason = "EMPTY_TITLE")
+        val url = "${normalizedBaseUrl()}api/search".toHttpUrl().newBuilder()
+            .apply {
+                addQueryParameter("track_name", queryTitle)
+                if (queryArtist.isNotBlank()) addQueryParameter("artist_name", queryArtist)
+            }
+            .build()
+            .toString()
+
+        val resp = fetcher(url)
+        val body = resp.body ?: return LyricsFetchOutcome(
+            httpStatus = resp.statusCode,
+            skipped = resp.skippedReason != null,
+            rejectionReason = resp.skippedReason ?: resp.errorReason ?: "HTTP_${resp.statusCode}",
+        )
+        val array = runCatching { JSONArray(body) }.getOrNull()
+            ?: return LyricsFetchOutcome(httpStatus = resp.statusCode, rejectionReason = "MALFORMED_SEARCH_JSON")
+
+        if (array.length() == 0) {
+            return LyricsFetchOutcome(httpStatus = resp.statusCode, rejectionReason = "EMPTY_SEARCH_RESULTS")
+        }
+
+        var bestResult: LyricsResult? = null
+        var sawPlainOnly = false
+        for (i in 0 until array.length()) {
+            val candidateJson = array.optJSONObject(i) ?: continue
+            val evaluated = evaluateCandidateJson(
+                json = candidateJson,
+                expectedTitle = expectedTitle,
+                expectedArtist = expectedArtist,
+                expectedAlbum = expectedAlbum,
+                expectedDurationMs = expectedDurationMs,
+                requireFieldValidation = true,
+                httpStatus = resp.statusCode,
+            )
+            val cand = evaluated.result
+            if (cand != null) {
+                if (bestResult == null || cand.matchConfidence > bestResult.matchConfidence ||
+                    (cand.matchConfidence == bestResult.matchConfidence && cand.durationDifferenceMs < bestResult.durationDifferenceMs)
+                ) {
+                    bestResult = cand
+                }
+            } else if (evaluated.rejectionReason == "PLAIN_ONLY_REJECTED") {
+                sawPlainOnly = true
+            }
+        }
+
+        return if (bestResult != null) {
+            LyricsFetchOutcome(result = bestResult, httpStatus = resp.statusCode)
+        } else {
+            LyricsFetchOutcome(
+                httpStatus = resp.statusCode,
+                rejectionReason = if (sawPlainOnly) "PLAIN_ONLY_REJECTED" else "NO_VALID_SYNCED_CANDIDATE",
+            )
+        }
+    }
+
+    private fun evaluateCandidateJson(
+        json: JSONObject,
+        expectedTitle: String,
+        expectedArtist: String,
+        expectedAlbum: String?,
+        expectedDurationMs: Long?,
+        requireFieldValidation: Boolean,
+        httpStatus: Int,
+    ): LyricsFetchOutcome {
+        if (json.optBoolean("instrumental", false)) {
+            return LyricsFetchOutcome(httpStatus = httpStatus, rejectionReason = "INSTRUMENTAL")
+        }
+
+        val syncedLyrics = json.optString("syncedLyrics", "").trim().takeIf { it.isNotEmpty() && it != "null" }
+        val plainLyrics = json.optString("plainLyrics", "").trim().takeIf { it.isNotEmpty() && it != "null" }
+        if (syncedLyrics == null) {
+            val reason = if (plainLyrics != null) "PLAIN_ONLY_REJECTED" else "EMPTY_LYRICS"
+            return LyricsFetchOutcome(httpStatus = httpStatus, rejectionReason = reason)
+        }
+
+        val trackName = json.optString("trackName", "")
+            .ifBlank { json.optString("name", "") }
+            .takeIf { it.isNotBlank() }
+        val artistName = json.optString("artistName", "").takeIf { it.isNotBlank() }
+        val albumName = json.optString("albumName", "").takeIf { it.isNotBlank() }
+        val durationSec = json.optDouble("duration", Double.NaN)
+            .takeIf { it.isFinite() && it > 0.0 }
+        val candDurationMs = durationSec?.let { (it * 1000.0).toLong() }
+
+        val verdict = if (trackName != null && artistName != null) {
+            LyricsMatching.evaluateMatch(
+                expectedTitle = expectedTitle,
+                expectedArtist = expectedArtist,
+                expectedAlbum = expectedAlbum,
+                expectedDurationMs = expectedDurationMs,
+                candidateTitle = trackName,
+                candidateArtist = artistName,
+                candidateAlbum = albumName,
+                candidateDurationMs = candDurationMs,
+                maxDurationToleranceMs = MAX_DURATION_TOLERANCE_MS,
+                allowUnstatedDuration = !requireFieldValidation,
+            ) ?: return LyricsFetchOutcome(httpStatus = httpStatus, rejectionReason = "WRONG_RECORDING")
+        } else {
+            if (requireFieldValidation) {
+                return LyricsFetchOutcome(httpStatus = httpStatus, rejectionReason = "MISSING_CANDIDATE_METADATA")
+            }
+            val diff = if (expectedDurationMs != null && expectedDurationMs > 0L && candDurationMs != null) {
+                val d = abs(expectedDurationMs - candDurationMs)
+                if (d > MAX_DURATION_TOLERANCE_MS) {
+                    return LyricsFetchOutcome(httpStatus = httpStatus, rejectionReason = "DURATION_MISMATCH")
+                }
+                d
             } else {
-                Log.e(TAG, "API returned unexpected code $responseCode")
+                0L
             }
-        } catch (e: java.net.SocketTimeoutException) {
-            Log.e(TAG, "Timeout fetching lyrics", e)
-        } catch (e: Exception) {
-            Log.e(TAG, "Error fetching lyrics", e)
+            LyricsMatching.MatchVerdict(confidence = 85, durationDifferenceMs = diff)
         }
-        return@withContext null
+
+        val parsed = ProviderLyrics.parseTimed(
+            raw = syncedLyrics,
+            expectedDurationMs = expectedDurationMs,
+        ) ?: return LyricsFetchOutcome(httpStatus = httpStatus, rejectionReason = "INVALID_SYNCED_LRC")
+
+        // LRCLIB is classified as a line-synced fallback unless explicitly verified word runs exist,
+        // and standard LRCLIB syncedLyrics contains only line timestamps.
+        val resolvedSync = if (parsed.syncLevel.priority >= SyncLevel.WORD.priority) parsed.syncLevel else SyncLevel.LINE
+        return LyricsFetchOutcome(
+            result = LyricsResult(
+                text = parsed.canonicalText,
+                syncLevel = resolvedSync,
+                providerName = name,
+                matchConfidence = verdict.confidence,
+                durationDifferenceMs = verdict.durationDifferenceMs,
+                sourceId = id,
+                timingTypeLabel = if (resolvedSync == SyncLevel.LINE) "line" else parsed.formatLabel.lowercase(),
+                matchedTitle = trackName ?: expectedTitle,
+                matchedArtist = artistName ?: expectedArtist,
+                matchedDurationMs = candDurationMs ?: expectedDurationMs,
+            ),
+            httpStatus = httpStatus,
+        )
     }
 
-    private suspend fun trySearchEndpoint(title: String, artist: String): LyricsResult? = withContext(Dispatchers.IO) {
-        try {
-            val cleanT = cleanTitle(title)
-            val query = "$cleanT $artist".trim()
-            val queryEncoded = URLEncoder.encode(query, "UTF-8")
-            val urlString = "https://lrclib.net/api/search?q=$queryEncoded"
+    private fun normalizedBaseUrl(): String = if (baseUrl.endsWith("/")) baseUrl else "$baseUrl/"
 
-            Log.d(TAG, "Requesting Search API: $urlString")
-            val url = URL(urlString)
-            val connection = url.openConnection() as HttpURLConnection
-            connection.requestMethod = "GET"
-            connection.setRequestProperty("User-Agent", "Gratia Music Player (https://github.com/theonlyhussain/gratia)")
-            connection.connectTimeout = 8000
-            connection.readTimeout = 8000
-
-            if (connection.responseCode == 200) {
-                val response = connection.inputStream.bufferedReader().use { it.readText() }
-                val jsonArray = org.json.JSONArray(response)
-                
-                if (jsonArray.length() > 0) {
-                    // Just take the best (first) match
-                    val bestMatch = jsonArray.getJSONObject(0)
-                    val syncedLyrics = bestMatch.optString("syncedLyrics")
-                    val plainLyrics = bestMatch.optString("plainLyrics")
-
-                    if (syncedLyrics.isNotBlank()) {
-                        return@withContext LyricsResult(syncedLyrics, SyncLevel.LINE, name, 80, 0L)
-                    } else if (plainLyrics.isNotBlank()) {
-                        return@withContext LyricsResult(plainLyrics, SyncLevel.UNSYNCED, name, 80, 0L)
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error in search endpoint fallback", e)
-        }
-        return@withContext null
+    companion object {
+        const val PROVIDER_NAME = "LRCLIB"
+        const val DEFAULT_BASE_URL = "https://lrclib.net/"
+        private const val MAX_DURATION_TOLERANCE_MS = 10_000L
     }
 }

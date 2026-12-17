@@ -1,11 +1,14 @@
 package com.gratia.music.ui.screens
 
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -27,18 +30,21 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.gratia.music.GratiaApp
+import com.gratia.music.data.ProfileImageSlot
+import com.gratia.music.data.ProfileImageStorage
 import com.gratia.music.data.model.UserProfileEntity
-import com.gratia.music.data.repository.SongRepository
 import com.gratia.music.ui.components.AppleLargeTitleHeader
-import com.gratia.music.ui.components.bounceClick
-import com.gratia.music.ui.components.clickableWithScale
 import com.gratia.music.ui.components.GratiaText
+import com.gratia.music.ui.glass.GlassPreset
+import com.gratia.music.ui.glass.LiquidGlassSurface
 import com.gratia.music.ui.theme.GratiaTheme
 import com.gratia.music.ui.theme.Inter
 import com.gratia.music.ui.theme.SpaceGrotesk
@@ -55,35 +61,34 @@ fun YouScreen(
     onNavigateToListeningHistory: () -> Unit,
     onNavigateToAppearance: () -> Unit,
     onNavigateToEqualizer: () -> Unit,
-    onNavigateToSmartUpdate: () -> Unit,
+    onNavigateToUpdate: () -> Unit,
     onNavigateToLibrarySettings: () -> Unit,
     onNavigateToAbout: () -> Unit,
-    onNavigateToSongs: () -> Unit,
-    onNavigateToAlbums: () -> Unit,
-    onNavigateToArtists: () -> Unit,
-    onNavigateToPlaylists: () -> Unit,
-    onNavigateToPlayback: () -> Unit
+    onNavigateToPlayback: () -> Unit,
+    onNavigateToLyrics: () -> Unit,
+    onNavigateToDownloads: () -> Unit,
+    onNavigateToLicenses: () -> Unit = onNavigateToAbout,
+    onNavigateToStats: () -> Unit = onNavigateToListeningHistory,
+    @Suppress("UNUSED_PARAMETER") onNavigateToSongs: () -> Unit = {},
+    @Suppress("UNUSED_PARAMETER") onNavigateToAlbums: () -> Unit = {},
+    @Suppress("UNUSED_PARAMETER") onNavigateToArtists: () -> Unit = {},
+    @Suppress("UNUSED_PARAMETER") onNavigateToPlaylists: () -> Unit = {},
+    profileDaoProvider: () -> com.gratia.music.data.dao.UserProfileDao = {
+        GratiaApp.instance.database.userProfileDao()
+    },
+    updateManagerProvider: () -> com.gratia.music.updater.UpdateManager = {
+        GratiaApp.instance.updateManager
+    },
 ) {
     val context = LocalContext.current
     val hapticFeedback = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    val songRepo = remember { SongRepository(GratiaApp.instance.database.songDao()) }
-    val profileDao = remember { GratiaApp.instance.database.userProfileDao() }
-    val playlistDao = remember { GratiaApp.instance.database.playlistDao() }
-    
-    val songCount by songRepo.getSongCount().collectAsState(initial = 0)
-    val allSongs by songRepo.getAllSongs().collectAsState(initial = emptyList())
-    val playlists by playlistDao.getAllPlaylists().collectAsState(initial = emptyList())
-    
-    val albumCount = remember(allSongs) { allSongs.mapNotNull { it.album }.distinct().size }
-    val artistCount = remember(allSongs) { allSongs.map { it.artist }.distinct().size }
+    val profileDao = remember { profileDaoProvider() }
 
     // Settings state
     val settingsDataStore = remember { com.gratia.music.data.SettingsDataStore(context) }
-    val smartUpdateEnabled by settingsDataStore.smartUpdateEnabledFlow.collectAsState(initial = false)
-    val onlineDataEnabled by settingsDataStore.onlineDataEnabledFlow.collectAsState(initial = true)
-    val updateState by GratiaApp.instance.updateManager.state.collectAsState()
-    val coroutineScope = rememberCoroutineScope()
+    val updateManager = remember { updateManagerProvider() }
+    val updateState by updateManager.state.collectAsState()
 
     // Profile state
     val profileFlow by profileDao.getProfile().collectAsState(initial = null)
@@ -93,14 +98,12 @@ fun YouScreen(
     var hasChanges by remember { mutableStateOf(false) }
     var isEditing by remember { mutableStateOf(false) }
     var saveSuccess by remember { mutableStateOf(false) }
-    
-    var showOnlineDataWarning by remember { mutableStateOf(false) }
 
-    val versionName = remember {
+    val versionName = remember(context) {
         try {
             val pInfo = context.packageManager.getPackageInfo(context.packageName, 0)
-            pInfo.versionName
-        } catch (e: Exception) {
+            pInfo.versionName ?: "Unknown"
+        } catch (_: Exception) {
             "Unknown"
         }
     }
@@ -115,54 +118,70 @@ fun YouScreen(
         }
     }
 
-    val avatarPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        uri ?: return@rememberLauncherForActivityResult
-        scope.launch {
-            withContext(Dispatchers.IO) {
-                val timestamp = System.currentTimeMillis()
-                val file = File(context.filesDir, "profile_avatar_$timestamp.jpg")
-                try {
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        file.outputStream().use { output ->
-                            input.copyTo(output)
-                        }
-                    }
-                    val currentDbAvatar = profileFlow?.avatarPath
-                    if (avatarPath != null && avatarPath != currentDbAvatar) {
-                        File(avatarPath!!).delete()
-                    }
-                    avatarPath = file.absolutePath
-                    hasChanges = true
-                } catch (_: Exception) {}
-            }
+    suspend fun persistProfileImages(nextAvatar: String?, nextBanner: String?) {
+        withContext(Dispatchers.IO) {
+            val existing = profileDao.getProfileOnce()
+            val resolvedName = existing?.displayName?.takeIf { it.isNotBlank() }
+                ?: displayName.trim().ifBlank { "Music Lover" }
+            profileDao.upsertProfile(
+                UserProfileEntity(
+                    displayName = resolvedName,
+                    avatarPath = nextAvatar,
+                    bannerPath = nextBanner,
+                    updatedAt = System.currentTimeMillis(),
+                )
+            )
         }
     }
 
-    val bannerPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        uri ?: return@rememberLauncherForActivityResult
+    fun handlePickedImage(slot: ProfileImageSlot, uri: Uri?) {
+        // Cancellation leaves any existing image untouched.
+        if (uri == null) return
         scope.launch {
-            withContext(Dispatchers.IO) {
-                val timestamp = System.currentTimeMillis()
-                val file = File(context.filesDir, "profile_banner_$timestamp.jpg")
-                try {
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        file.outputStream().use { output ->
-                            input.copyTo(output)
-                        }
-                    }
-                    val currentDbBanner = profileFlow?.bannerPath
-                    if (bannerPath != null && bannerPath != currentDbBanner) {
-                        File(bannerPath!!).delete()
-                    }
-                    bannerPath = file.absolutePath
-                    hasChanges = true
-                } catch (_: Exception) {}
+            val savedPath = ProfileImageStorage.persistImage(context, slot, uri)
+            if (savedPath == null) {
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    Toast.makeText(
+                        context.applicationContext,
+                        "Couldn't load selected image",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+                return@launch
             }
+            when (slot) {
+                ProfileImageSlot.AVATAR -> avatarPath = savedPath
+                ProfileImageSlot.BANNER -> bannerPath = savedPath
+            }
+            val nextAvatar = if (slot == ProfileImageSlot.AVATAR) savedPath else avatarPath
+            val nextBanner = if (slot == ProfileImageSlot.BANNER) savedPath else bannerPath
+            persistProfileImages(nextAvatar, nextBanner)
         }
+    }
+
+    fun clearPickedImage(slot: ProfileImageSlot) {
+        when (slot) {
+            ProfileImageSlot.AVATAR -> avatarPath = null
+            ProfileImageSlot.BANNER -> bannerPath = null
+        }
+        val nextAvatar = if (slot == ProfileImageSlot.AVATAR) null else avatarPath
+        val nextBanner = if (slot == ProfileImageSlot.BANNER) null else bannerPath
+        scope.launch {
+            persistProfileImages(nextAvatar, nextBanner)
+            ProfileImageStorage.clearSlotImages(context, slot)
+        }
+    }
+
+    val avatarPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        handlePickedImage(ProfileImageSlot.AVATAR, uri)
+    }
+
+    val bannerPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        handlePickedImage(ProfileImageSlot.BANNER, uri)
     }
 
     val bottomInset = com.gratia.music.ui.LocalBottomPadding.current
@@ -173,12 +192,15 @@ fun YouScreen(
             .background(GratiaTheme.colors.background)
             .verticalScroll(rememberScrollState())
             .statusBarsPadding()
-            .padding(bottom = bottomInset + 32.dp),
+            .padding(bottom = bottomInset + 36.dp),
     ) {
         AppleLargeTitleHeader(
             title = "You",
             onBack = onNavigateBack
         )
+
+        val hasValidBanner = remember(bannerPath) { ProfileImageStorage.isReadableImageFile(bannerPath) }
+        val hasValidAvatar = remember(avatarPath) { ProfileImageStorage.isReadableImageFile(avatarPath) }
 
         // Banner image
         Box(
@@ -187,11 +209,21 @@ fun YouScreen(
                 .padding(horizontal = 16.dp)
                 .height(140.dp)
                 .clip(RoundedCornerShape(16.dp))
-                .clickable(enabled = isEditing) { bannerPicker.launch(arrayOf("image/*")) }
+                .testTag("profile_banner_picker")
+                .clickable(enabled = isEditing) {
+                    bannerPicker.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
+                }
         ) {
-            if (bannerPath != null && File(bannerPath!!).exists()) {
+            if (hasValidBanner && bannerPath != null) {
                 AsyncImage(
-                    model = File(bannerPath!!),
+                    model = remember(bannerPath) {
+                        ImageRequest.Builder(context)
+                            .data(File(bannerPath!!))
+                            .crossfade(true)
+                            .build()
+                    },
                     contentDescription = "Banner",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -230,23 +262,37 @@ fun YouScreen(
                 .offset(y = (-32).dp),
             contentAlignment = Alignment.Center
         ) {
-            Surface(
+            LiquidGlassSurface(
                 modifier = Modifier
                     .size(80.dp)
-                    .clickable(enabled = isEditing) { avatarPicker.launch(arrayOf("image/*")) },
+                    .testTag("profile_avatar_picker")
+                    .clickable(enabled = isEditing) {
+                        avatarPicker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
+                    },
                 shape = CircleShape,
-                color = GratiaTheme.colors.surface,
-                shadowElevation = 4.dp,
+                preset = GlassPreset.HEADER_CONTROL,
+                useBackdropCapture = false,
+                normalBackgroundColor = GratiaTheme.colors.surface.copy(alpha = 1f),
+                normalBorderColor = GratiaTheme.colors.glassBorder.copy(alpha = 0.6f),
+                normalBorderWidth = 0.75.dp,
+                normalElevation = 4.dp,
             ) {
-                if (avatarPath != null && File(avatarPath!!).exists()) {
-                    AsyncImage(
-                        model = File(avatarPath!!),
-                        contentDescription = "Avatar",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize().clip(CircleShape)
-                    )
-                } else {
-                    Box(contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    if (hasValidAvatar && avatarPath != null) {
+                        AsyncImage(
+                            model = remember(avatarPath) {
+                                ImageRequest.Builder(context)
+                                    .data(File(avatarPath!!))
+                                    .crossfade(true)
+                                    .build()
+                            },
+                            contentDescription = "Avatar",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize().clip(CircleShape)
+                        )
+                    } else {
                         Text(
                             displayName.take(1).uppercase(),
                             fontFamily = SpaceGrotesk,
@@ -260,7 +306,7 @@ fun YouScreen(
         }
 
         AnimatedVisibility(
-            visible = isEditing && (avatarPath != null || bannerPath != null),
+            visible = isEditing && (hasValidAvatar || hasValidBanner),
             modifier = Modifier.offset(y = (-24).dp),
             enter = fadeIn() + expandVertically(animationSpec = spring(stiffness = 300f)),
             exit = fadeOut() + shrinkVertically(animationSpec = spring(stiffness = 300f))
@@ -269,16 +315,16 @@ fun YouScreen(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.Center
             ) {
-                if (avatarPath != null) {
-                    TextButton(onClick = { avatarPath = null; hasChanges = true }) {
+                if (hasValidAvatar) {
+                    TextButton(onClick = { clearPickedImage(ProfileImageSlot.AVATAR) }) {
                         Text("Remove Picture", fontFamily = Inter, fontSize = 12.sp, color = GratiaTheme.colors.error)
                     }
                 }
-                if (avatarPath != null && bannerPath != null) {
+                if (hasValidAvatar && hasValidBanner) {
                     Spacer(modifier = Modifier.width(16.dp))
                 }
-                if (bannerPath != null) {
-                    TextButton(onClick = { bannerPath = null; hasChanges = true }) {
+                if (hasValidBanner) {
+                    TextButton(onClick = { clearPickedImage(ProfileImageSlot.BANNER) }) {
                         Text("Remove Cover", fontFamily = Inter, fontSize = 12.sp, color = GratiaTheme.colors.error)
                     }
                 }
@@ -286,7 +332,7 @@ fun YouScreen(
         }
 
         AnimatedVisibility(
-            visible = !isEditing || (avatarPath == null && bannerPath == null),
+            visible = !isEditing || (!hasValidAvatar && !hasValidBanner),
             modifier = Modifier.offset(y = (-24).dp),
             enter = expandVertically(animationSpec = spring(stiffness = 300f)),
             exit = shrinkVertically(animationSpec = spring(stiffness = 300f))
@@ -389,169 +435,188 @@ fun YouScreen(
 
         Spacer(Modifier.height(8.dp))
 
-        // LIBRARY
-        SectionTitle("LIBRARY")
-        SectionCard {
-            SettingsRow(icon = Icons.Default.Storage, iconBg = Color(0xFF8E8E93), title = "Storage", subtitle = "Local Device", onClick = onNavigateToStorage)
-            SettingsDivider()
-            SettingsRow(icon = Icons.Default.LibraryMusic, iconBg = Color(0xFF5856D6), title = "Songs", subtitle = "$songCount tracks", onClick = onNavigateToSongs)
-            SettingsDivider()
-            SettingsRow(icon = Icons.Default.Album, iconBg = Color(0xFFFF2D55), title = "Albums", subtitle = "$albumCount albums", onClick = onNavigateToAlbums)
-            SettingsDivider()
-            SettingsRow(icon = Icons.Default.Person, iconBg = Color(0xFFFF9500), title = "Artists", subtitle = "$artistCount artists", onClick = onNavigateToArtists)
-            SettingsDivider()
-            SettingsRow(icon = Icons.Default.QueueMusic, iconBg = Color(0xFF34C759), title = "Playlists", subtitle = "${playlists.size} playlists", onClick = onNavigateToPlaylists)
-        }
-        Spacer(Modifier.height(20.dp))
-
         // PLAYBACK
         SectionTitle("PLAYBACK")
         SectionCard {
             SettingsRow(
-                icon = Icons.Default.Speaker,
-                iconBg = Color(0xFF007AFF),
-                title = "Playback",
-                subtitle = "Crossfade",
+                icon = Icons.Default.Tune,
+                title = "Playback & Streaming Quality",
+                subtitle = "Crossfade, Wi-Fi / mobile quality and sources",
                 onClick = onNavigateToPlayback
             )
             SettingsDivider()
-            SettingsRow(icon = Icons.Default.BarChart, iconBg = Color(0xFF007AFF), title = "Listening History", subtitle = "Your listening statistics", onClick = onNavigateToListeningHistory)
-        }
-        Spacer(Modifier.height(20.dp))
-
-        // SETTINGS
-        SectionTitle("SETTINGS")
-        SectionCard {
-            SettingsRow(icon = Icons.Default.Palette, iconBg = Color(0xFFFF9500), title = "Appearance", subtitle = "Theme, OLED", onClick = onNavigateToAppearance)
-            SettingsDivider()
-            SettingsRow(icon = Icons.Default.GraphicEq, iconBg = Color(0xFFFF2D55), title = "Equalizer", subtitle = "Audio effects & frequencies", onClick = onNavigateToEqualizer)
-            SettingsDivider()
             SettingsRow(
-                icon = Icons.Default.Update, 
-                iconBg = Color(0xFF34C759), 
-                title = "Smart Update", 
-                subtitle = if (smartUpdateEnabled) "Enabled" else "Disabled", 
-                onClick = onNavigateToSmartUpdate,
-                badge = if (!smartUpdateEnabled) "Recommended" else null,
-                showDot = updateState is com.gratia.music.updater.UpdateState.UpdateAvailable || updateState is com.gratia.music.updater.UpdateState.ReadyToInstall
+                icon = Icons.Default.GraphicEq,
+                title = "Equalizer",
+                subtitle = "Adjust frequency bands and audio output",
+                onClick = onNavigateToEqualizer
             )
             SettingsDivider()
-            SettingsRow(icon = Icons.Default.Sync, iconBg = Color(0xFF5856D6), title = "Library", subtitle = "Local files & sync", onClick = onNavigateToLibrarySettings)
+            SettingsRow(
+                icon = Icons.Default.Subtitles,
+                title = "Lyrics",
+                subtitle = "Word animation, motion and focus blur",
+                onClick = onNavigateToLyrics
+            )
+            SettingsDivider()
+            SettingsRow(
+                icon = Icons.Default.BarChart,
+                title = "Listening Stats",
+                subtitle = "Play counts, top tracks and time listened",
+                onClick = onNavigateToStats
+            )
+            SettingsDivider()
+            SettingsRow(
+                icon = Icons.Default.History,
+                title = "Listening History",
+                subtitle = "Chronological timeline of played songs",
+                onClick = onNavigateToListeningHistory
+            )
         }
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(24.dp))
+
+        // LIBRARY & STORAGE
+        SectionTitle("LIBRARY & STORAGE")
+        SectionCard {
+            SettingsRow(
+                icon = Icons.Default.Storage,
+                title = "Storage & Cache",
+                subtitle = "Manage downloads, playback audio cache and artwork cache",
+                onClick = onNavigateToStorage
+            )
+            SettingsDivider()
+            SettingsRow(
+                icon = Icons.Default.Download,
+                title = "Downloaded Music",
+                subtitle = "Tracks saved permanently for offline listening",
+                onClick = onNavigateToDownloads
+            )
+            SettingsDivider()
+            SettingsRow(
+                icon = Icons.Default.FolderOpen,
+                title = "Local Files & Scanning",
+                subtitle = "Scan device storage for local audio files",
+                onClick = onNavigateToLibrarySettings
+            )
+        }
+        Spacer(Modifier.height(24.dp))
+
+        // APP PREFERENCES
+        SectionTitle("APP PREFERENCES")
+        SectionCard {
+            SettingsRow(
+                icon = Icons.Default.Palette,
+                title = "Appearance",
+                subtitle = "Theme mode and OLED black background",
+                onClick = onNavigateToAppearance
+            )
+        }
+        Spacer(Modifier.height(24.dp))
+
+        // UPDATES
+        SectionTitle("UPDATES")
+        SectionCard {
+            SettingsRow(
+                icon = Icons.Default.Update,
+                title = "Check for Updates",
+                subtitle = updateStatusSubtitle(updateState),
+                onClick = onNavigateToUpdate,
+                showDot = updateState is com.gratia.music.updater.UpdateState.UpdateAvailable ||
+                    updateState is com.gratia.music.updater.UpdateState.ReadyToInstall
+            )
+        }
+        Spacer(Modifier.height(24.dp))
 
         // ABOUT
         SectionTitle("ABOUT")
         SectionCard {
-            SettingsRow(icon = Icons.Default.PrivacyTip, iconBg = Color(0xFF8E8E93), title = "Privacy", subtitle = "All data stays on your device", onClick = {}, showChevron = false)
-            SettingsDivider()
             SettingsRow(
-                icon = Icons.Default.CloudQueue, 
-                iconBg = Color(0xFF32ADE6), 
-                title = "Online Data", 
-                subtitle = if (onlineDataEnabled) "Enabled (APIs active)" else "Disabled (Local only)", 
-                onClick = { 
-                    if (onlineDataEnabled) {
-                        showOnlineDataWarning = true
-                    } else {
-                        coroutineScope.launch { settingsDataStore.setOnlineDataEnabled(true) } 
-                    }
-                }, 
-                showChevron = false
+                icon = Icons.Default.Info,
+                title = "About Gratia",
+                subtitle = "Version $versionName · Source code & contact",
+                onClick = onNavigateToAbout
             )
             SettingsDivider()
-            SettingsRow(icon = Icons.Default.Info, iconBg = Color(0xFF007AFF), title = "About Gratia", subtitle = "Version $versionName", onClick = onNavigateToAbout, showChevron = true)
+            SettingsRow(
+                icon = Icons.Default.Description,
+                title = "Open-Source Licenses",
+                subtitle = "GNU GPL v3.0 and resolved third-party libraries",
+                onClick = onNavigateToLicenses
+            )
         }
-        
-        Spacer(Modifier.height(56.dp))
-    }
 
-    if (showOnlineDataWarning) {
-        androidx.compose.material3.AlertDialog(
-            onDismissRequest = { showOnlineDataWarning = false },
-            title = { androidx.compose.material3.Text("Disable Online Data?", fontFamily = com.gratia.music.ui.theme.SpaceGrotesk, fontWeight = FontWeight.Bold, color = GratiaTheme.colors.textPrimary) },
-            text = { 
-                androidx.compose.material3.Text(
-                    "Are you sure you want to disable Online Data? Gratia will no longer fetch missing artist images, biographies, or lyrics from the internet. You will only see what is already stored locally on your device.",
-                    fontFamily = com.gratia.music.ui.theme.Inter,
-                    color = GratiaTheme.colors.textSecondary
-                )
-            },
-            confirmButton = {
-                androidx.compose.material3.TextButton(onClick = {
-                    coroutineScope.launch { settingsDataStore.setOnlineDataEnabled(false) }
-                    showOnlineDataWarning = false
-                }) {
-                    androidx.compose.material3.Text("Disable", color = Color(0xFFFF3B30), fontFamily = com.gratia.music.ui.theme.Inter, fontWeight = FontWeight.SemiBold)
-                }
-            },
-            dismissButton = {
-                androidx.compose.material3.TextButton(onClick = { showOnlineDataWarning = false }) {
-                    androidx.compose.material3.Text("Cancel", color = GratiaTheme.colors.textSecondary, fontFamily = com.gratia.music.ui.theme.Inter)
-                }
-            },
-            containerColor = GratiaTheme.colors.surface
-        )
+        Spacer(Modifier.height(48.dp))
     }
+}
+
+/**
+ * One status line describing what a check for updates would find right now.
+ * Deliberately the same vocabulary as the updater screen, so the row and the
+ * screen it opens never disagree about what is happening.
+ */
+private fun updateStatusSubtitle(state: com.gratia.music.updater.UpdateState): String = when (state) {
+    is com.gratia.music.updater.UpdateState.Checking -> "Checking for updates…"
+    is com.gratia.music.updater.UpdateState.UpToDate -> "You're up to date"
+    is com.gratia.music.updater.UpdateState.UpdateAvailable -> "Version ${state.version} is available"
+    is com.gratia.music.updater.UpdateState.Downloading -> "Downloading update…"
+    is com.gratia.music.updater.UpdateState.ReadyToInstall -> "Ready to install"
+    is com.gratia.music.updater.UpdateState.Error -> "Couldn't check — tap to try again"
+    is com.gratia.music.updater.UpdateState.Idle -> "Gratia checks only when you ask"
 }
 
 @Composable
 private fun SectionTitle(title: String) {
     Text(
-        title, 
-        fontFamily = Inter, 
-        fontWeight = FontWeight.SemiBold, 
+        title,
+        fontFamily = Inter,
+        fontWeight = FontWeight.SemiBold,
         fontSize = 11.sp,
-        color = GratiaTheme.colors.textSecondary, 
+        color = GratiaTheme.colors.textSecondary,
         letterSpacing = 1.sp,
-        modifier = Modifier.padding(horizontal = 32.dp, vertical = 8.dp)
+        modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
     )
 }
 
 @Composable
 private fun SectionCard(content: @Composable ColumnScope.() -> Unit) {
-    Column(
+    LiquidGlassSurface(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(GratiaTheme.colors.surface),
-        content = content
-    )
+            .padding(horizontal = 16.dp),
+        shape = RoundedCornerShape(16.dp),
+        preset = GlassPreset.PANEL_CARD,
+        useBackdropCapture = false,
+        normalBackgroundColor = GratiaTheme.colors.surface.copy(alpha = 1f),
+        normalBorderColor = GratiaTheme.colors.glassBorder.copy(alpha = 0.6f),
+        normalBorderWidth = 0.5.dp,
+    ) {
+        Column(modifier = Modifier.fillMaxWidth(), content = content)
+    }
 }
 
 @Composable
 private fun SettingsRow(
     icon: ImageVector,
-    iconBg: Color,
     title: String,
     subtitle: String? = null,
     onClick: () -> Unit,
-    badge: String? = null,
     showDot: Boolean = false,
     showChevron: Boolean = true
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickableWithScale(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .heightIn(min = 58.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(
-            modifier = Modifier
-                .size(32.dp)
-                .clip(RoundedCornerShape(7.dp))
-                .background(iconBg),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = Color.White,
-                modifier = Modifier.size(20.dp)
-            )
-        }
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = GratiaTheme.colors.textSecondary,
+            modifier = Modifier.size(20.dp)
+        )
 
         Spacer(Modifier.width(14.dp))
 
@@ -561,22 +626,14 @@ private fun SettingsRow(
                 style = GratiaTheme.typography.body,
                 color = GratiaTheme.colors.textPrimary
             )
-            if (subtitle != null) {
+            if (!subtitle.isNullOrBlank()) {
+                Spacer(Modifier.height(2.dp))
                 GratiaText(
                     text = subtitle,
                     style = GratiaTheme.typography.caption,
                     color = GratiaTheme.colors.textSecondary
                 )
             }
-        }
-
-        if (badge != null) {
-            GratiaText(
-                text = badge,
-                style = GratiaTheme.typography.caption,
-                color = GratiaTheme.colors.accent
-            )
-            Spacer(Modifier.width(8.dp))
         }
 
         if (showDot) {
@@ -594,17 +651,67 @@ private fun SettingsRow(
                 imageVector = Icons.Default.ChevronRight,
                 contentDescription = null,
                 tint = GratiaTheme.colors.textSecondary.copy(alpha = 0.5f),
-                modifier = Modifier.size(20.dp)
+                modifier = Modifier.size(18.dp)
             )
         }
     }
 }
 
 @Composable
+private fun SettingsSwitchRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 58.dp)
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = GratiaTheme.colors.textSecondary,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            GratiaText(
+                text = title,
+                style = GratiaTheme.typography.body,
+                color = GratiaTheme.colors.textPrimary
+            )
+            Spacer(Modifier.height(2.dp))
+            GratiaText(
+                text = subtitle,
+                style = GratiaTheme.typography.caption,
+                color = GratiaTheme.colors.textSecondary
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = GratiaTheme.colors.background,
+                checkedTrackColor = GratiaTheme.colors.accent,
+                uncheckedThumbColor = GratiaTheme.colors.textSecondary,
+                uncheckedTrackColor = GratiaTheme.colors.surfaceHover
+            )
+        )
+    }
+}
+
+@Composable
 private fun SettingsDivider() {
     HorizontalDivider(
-        modifier = Modifier.padding(start = 62.dp),
+        modifier = Modifier.padding(start = 50.dp),
         thickness = 0.5.dp,
-        color = GratiaTheme.colors.textSecondary.copy(alpha = 0.15f)
+        color = GratiaTheme.colors.glassBorder.copy(alpha = 0.6f)
     )
 }

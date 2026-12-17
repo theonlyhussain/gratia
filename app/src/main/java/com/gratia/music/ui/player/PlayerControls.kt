@@ -64,7 +64,15 @@ fun PlayerControls(
     modifier: Modifier = Modifier,
     glowColor: Color = Color.White,
     canGoPrevious: Boolean = true,
-    canGoNext: Boolean = true
+    canGoNext: Boolean = true,
+    /**
+     * True while the selected track is being fetched — resolving a stream or
+     * buffering it. The hero control becomes a spinner for exactly that
+     * window, in the same 72dp footprint, so loading is communicated from the
+     * place the listener's eye already rests (spec 39–41).
+     */
+    isLoading: Boolean = false,
+    reduceAnimation: Boolean = false,
 ) {
     Row(
         modifier = modifier.fillMaxWidth(),
@@ -72,14 +80,16 @@ fun PlayerControls(
         verticalAlignment = Alignment.CenterVertically
     ) {
         // Previous
-        PlayerButton(
-            icon = Icons.Rounded.FastRewind,
+        SkipTransportButton(
+            vector = Icons.Rounded.FastRewind,
+            previous = true,
             onClick = onPrevious,
             contentDescription = "Previous",
             size = GratiaTheme.spacing.heroMedium, // 56dp
             iconSize = GratiaTheme.spacing.large, // 32dp
             tint = Color.White,
-            enabled = canGoPrevious
+            enabled = canGoPrevious,
+            reduceAnimation = reduceAnimation,
         )
 
         Spacer(Modifier.width(GratiaTheme.spacing.large)) // 32dp
@@ -88,43 +98,111 @@ fun PlayerControls(
         PlayPauseButton(
             isPlaying = isPlaying,
             onClick = onPlayPause,
-            glowColor = glowColor
+            glowColor = glowColor,
+            isLoading = isLoading,
+            reduceAnimation = reduceAnimation,
         )
 
         Spacer(Modifier.width(GratiaTheme.spacing.large)) // 32dp
 
         // Next
-        PlayerButton(
-            icon = Icons.Rounded.FastForward,
+        SkipTransportButton(
+            vector = Icons.Rounded.FastForward,
+            previous = false,
             onClick = onNext,
             contentDescription = "Next",
             size = GratiaTheme.spacing.heroMedium,
             iconSize = GratiaTheme.spacing.large,
             tint = Color.White,
-            enabled = canGoNext
+            enabled = canGoNext,
+            reduceAnimation = reduceAnimation,
         )
     }
 }
 
-/**
- * The hero play/pause button — clean, standalone icon.
- * No circular background, matching the minimal inspiration design.
- * Fast 150ms crossfade for responsive 120Hz-friendly transitions.
- */
 @Composable
-private fun PlayPauseButton(
-    isPlaying: Boolean,
+private fun SkipTransportButton(
+    vector: androidx.compose.ui.graphics.vector.ImageVector,
+    previous: Boolean,
     onClick: () -> Unit,
-    glowColor: Color
+    contentDescription: String,
+    size: androidx.compose.ui.unit.Dp,
+    iconSize: androidx.compose.ui.unit.Dp,
+    tint: Color,
+    enabled: Boolean,
+    reduceAnimation: Boolean,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val view = LocalView.current
     val haptics = GratiaTheme.haptics
-    val motion = GratiaTheme.motion
+    val skipMotion = rememberPlayerSkipMotion(active = enabled, reduceMotion = reduceAnimation)
 
     val scale by animateFloatAsState(
-        targetValue = if (isPressed) 0.85f else 1f,
+        targetValue = if (isPressed && enabled) 0.88f else 1f,
+        animationSpec = spring(dampingRatio = 0.5f, stiffness = 600f),
+        label = "skipScale"
+    )
+
+    Box(
+        modifier = Modifier
+            .size(size)
+            .playerSkipPressCircle(
+                motion = skipMotion,
+                interactionSource = interactionSource,
+                enabled = enabled,
+                tint = tint,
+                glyphSize = iconSize,
+                diameter = size,
+            )
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+                alpha = if (enabled) 1f else 0.35f
+            }
+            .clip(CircleShape)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                enabled = enabled,
+                onClick = {
+                    haptics.light(view)
+                    skipMotion.onTap()
+                    onClick()
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        PlayerSkipGlyph(
+            motion = skipMotion,
+            vector = vector,
+            contentDescription = contentDescription,
+            tint = tint,
+            modifier = Modifier.size(iconSize),
+            previous = previous,
+        )
+    }
+}
+
+/**
+ * The hero play/pause button — clean, standalone morphing glyph with spring pinch pulse.
+ */
+@Composable
+private fun PlayPauseButton(
+    isPlaying: Boolean,
+    onClick: () -> Unit,
+    glowColor: Color,
+    isLoading: Boolean = false,
+    reduceAnimation: Boolean = false,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val view = LocalView.current
+    val haptics = GratiaTheme.haptics
+    val tapCount = androidx.compose.runtime.remember { androidx.compose.runtime.mutableIntStateOf(0) }
+
+    val scale by animateFloatAsState(
+        targetValue = if (isPressed) 0.88f else 1f,
         animationSpec = spring(dampingRatio = 0.5f, stiffness = 600f),
         label = "playBtnScale"
     )
@@ -142,25 +220,29 @@ private fun PlayPauseButton(
                 indication = null,
                 onClick = {
                     haptics.medium(view)
+                    tapCount.intValue++
                     onClick()
                 }
             ),
         contentAlignment = Alignment.Center
     ) {
-        // Fast crossfade between Play and Pause icons (150ms for 120Hz responsiveness)
-        AnimatedContent(
-            targetState = isPlaying,
-            transitionSpec = {
-                (fadeIn(tween(motion.fast)) + scaleIn(tween(motion.fast), initialScale = 0.85f)) togetherWith
-                    (fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.85f))
-            },
-            label = "playPauseIcon"
-        ) { playing ->
-            GratiaIcon(
-                imageVector = if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                contentDescription = if (playing) "Pause" else "Play",
+        if (isLoading) {
+            androidx.compose.material3.CircularProgressIndicator(
+                modifier = Modifier.size(40.dp),
+                strokeWidth = 3.dp,
+                color = Color.White
+            )
+        } else {
+            PlayPauseControl(
+                isPlaying = isPlaying,
+                isLoading = false,
+                size = 48.dp,
                 tint = Color.White,
-                size = 48.dp
+                reduceMotion = reduceAnimation,
+                enablePressCircle = true,
+                interactionSource = interactionSource,
+                pressCircleDiameter = 72.dp,
+                tapTrigger = tapCount.intValue,
             )
         }
     }

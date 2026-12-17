@@ -2,7 +2,10 @@ package com.gratia.music.provider.ytmusic.innertube
 
 import com.gratia.music.provider.ytmusic.model.Account
 import com.gratia.music.provider.ytmusic.model.ArtistPage
+import com.gratia.music.provider.ytmusic.model.BrowseCard
+import com.gratia.music.provider.ytmusic.model.BrowseCategoryRef
 import com.gratia.music.provider.ytmusic.model.BrowseItem
+import com.gratia.music.provider.ytmusic.model.BrowseShelf
 import com.gratia.music.provider.ytmusic.model.BrowseType
 import com.gratia.music.provider.ytmusic.model.HomeShelf
 import com.gratia.music.provider.ytmusic.model.LibraryState
@@ -182,6 +185,154 @@ object InnertubeParser {
         return out
     }
 
+    // ---- Explore: categories and category pages -----------------------------
+
+    /**
+     * The category tiles on the Explore / Moods & genres landing page.
+     *
+     * They arrive as `musicNavigationButtonRenderer` — a button carrying a
+     * title and a browse endpoint that names both the page (`browseId`) and the
+     * shelf within it (`params`). Both are wanted: the id says which page, the
+     * token says which mood or genre on it.
+     */
+    fun parseCategories(root: JsonElement): List<BrowseCategoryRef> {
+        val seen = HashSet<String>()
+        return collectRenderers(root, "musicNavigationButtonRenderer").mapNotNull { button ->
+            val title = button.o("buttonText").runs()
+                .ifBlank { button.o("buttonText").s("simpleText").orEmpty() }
+            if (title.isBlank()) return@mapNotNull null
+            val endpoint = button.o("clickCommand").o("browseEndpoint")
+                ?: button.o("navigationEndpoint").o("browseEndpoint")
+            val browseId = endpoint.s("browseId") ?: return@mapNotNull null
+            val ref = BrowseCategoryRef(
+                title = title,
+                browseId = browseId,
+                params = endpoint.s("params"),
+            )
+            if (seen.add(ref.id)) ref else null
+        }
+    }
+
+    /**
+     * The shelves behind one Explore category (Hindi, Chill, 1990s, …).
+     *
+     * Walked rather than path-read, for the same reason [parseHomeContinuation]
+     * is: an Explore page, a mood page and a genre page do not share a container
+     * shape, and the renderers themselves are the stable part. Shelves keep the
+     * order they were found in, which is the order YouTube lays them out.
+     */
+    fun parseBrowseShelves(root: JsonElement): List<BrowseShelf> {
+        val out = mutableListOf<BrowseShelf>()
+        fun walk(node: JsonElement) {
+            when (node) {
+                is JsonObject -> {
+                    (node["musicCarouselShelfRenderer"] as? JsonObject)
+                        ?.let(::browseShelf)?.let(out::add)
+                    (node["musicShelfRenderer"] as? JsonObject)
+                        ?.let(::browseShelf)?.let(out::add)
+                    (node["gridRenderer"] as? JsonObject)
+                        ?.let(::browseShelf)?.let(out::add)
+                    node.values.forEach(::walk)
+                }
+                is JsonArray -> node.forEach(::walk)
+                else -> Unit
+            }
+        }
+        walk(root)
+        return out
+    }
+
+    private fun browseShelf(container: JsonObject): BrowseShelf? {
+        val header = container.o("header")
+        val title = header.o("musicCarouselShelfBasicHeaderRenderer").o("title").runs()
+            .ifBlank { header.o("musicHeaderRenderer").o("title").runs() }
+            .ifBlank { container.o("title").runs() }
+        if (VIDEO_WORD.containsMatchIn(title)) return null
+
+        // A carousel and a grid both keep their rows under a differently-named
+        // key while meaning the same thing.
+        val contents = (container["contents"] as? JsonArray)
+            ?: (container["items"] as? JsonArray)
+            ?: emptyList()
+        val cards = contents.mapNotNull { item ->
+            browseCardOf(item.o("musicTwoRowItemRenderer"))
+                ?: browseCardOf(item.o("musicResponsiveListItemRenderer"))
+        }
+        return if (cards.isEmpty()) null else BrowseShelf(title.ifBlank { "Explore" }, cards)
+    }
+
+    /**
+     * Classifies one browse card into the model the UI routes on.
+     *
+     * Reads the row's own `pageType` where YouTube states one, and falls back to
+     * the id prefixes that are stable in practice — `MPRE` is an album, `UC` a
+     * channel — so a slightly older layout still opens the right screen instead
+     * of dropping the row.
+     */
+    private fun browseCardOf(renderer: JsonObject?): BrowseCard? {
+        if (renderer == null) return null
+
+        val endpoint = renderer.o("navigationEndpoint")
+        val browseEndpoint = endpoint.o("browseEndpoint")
+        val pageType = browseEndpoint.o("browseEndpointContextSupportedConfigs")
+            .o("browseEndpointContextMusicConfig").s("pageType").orEmpty()
+        val rawBrowseId = browseEndpoint.s("browseId")
+        val videoId = endpoint.o("watchEndpoint").s("videoId")
+            ?: rawBrowseId?.takeIf { it.startsWith("MPED") }?.removePrefix("MPED")
+        // `MPED<videoId>` addresses a "non-music audio track page", which is a
+        // video id wearing a browse id — not a page anything can open.
+        val browseId = rawBrowseId?.takeUnless { it.startsWith("MPED") }
+
+        val columns = renderer.a("flexColumns").orEmpty()
+        val title = renderer.o("title").runs()
+            .ifBlank {
+                columns.getOrNull(0)
+                    .o("musicResponsiveListItemFlexColumnRenderer").o("text").runs()
+            }
+        if (title.isBlank()) return null
+        val subtitle = renderer.o("subtitle").runs()
+            .ifBlank {
+                columns.getOrNull(1)
+                    .o("musicResponsiveListItemFlexColumnRenderer").o("text").runs()
+            }
+
+        // Two-row cards and responsive-list rows keep their art under different
+        // keys; try both rather than branching on the renderer name.
+        val thumbnails = renderer.o("thumbnailRenderer").o("musicThumbnailRenderer")
+            .o("thumbnail").a("thumbnails")
+            ?: renderer.o("thumbnail").o("musicThumbnailRenderer")
+                .o("thumbnail").a("thumbnails")
+        val artworkUrl = thumbnails.best()
+
+        if (browseId == null) {
+            val playableId = videoId ?: return null
+            // Widescreen art on a playable card means a music-video upload
+            // rather than the catalogue track — same dead end as elsewhere.
+            if (thumbnails.isNotSquare()) return null
+            return BrowseCard.Track(
+                Song(
+                    videoId = playableId,
+                    title = title,
+                    artist = artistFromSubtitle(subtitle).takeIf { it.isNotBlank() }
+                        ?: "Unknown artist",
+                    thumbnailUrl = artworkUrl,
+                    durationText = subtitle.split(" • ").lastOrNull()
+                        ?.takeIf { it.matches(DURATION) },
+                ),
+            )
+        }
+
+        if (VIDEO_WORD.containsMatchIn(title) || VIDEO_WORD.containsMatchIn(subtitle)) return null
+
+        return when {
+            "ARTIST" in pageType || browseId.startsWith("UC") ->
+                BrowseCard.Artist(browseId, name = title, subtitle = subtitle, thumbnailUrl = artworkUrl)
+            "ALBUM" in pageType || browseId.startsWith("MPRE") ->
+                BrowseCard.Album(browseId, title, subtitle, artworkUrl)
+            else -> BrowseCard.Playlist(browseId, title, subtitle, artworkUrl)
+        }
+    }
+
     private fun carouselShelf(carousel: JsonObject): HomeShelf? {
         val header = carousel.o("header").o("musicCarouselShelfBasicHeaderRenderer")
         val title = header.o("title").runs()
@@ -274,9 +425,12 @@ object InnertubeParser {
      * across those shapes.
      */
     private fun subscriberCount(header: JsonElement?): String? {
-        val immersive = header.o("musicImmersiveHeaderRenderer") ?: return null
-        val button2 = immersive.o("subscriptionButton2").o("subscribeButtonRenderer")
-        val button1 = immersive.o("subscriptionButton").o("subscribeButtonRenderer")
+        val holder = header.o("musicImmersiveHeaderRenderer")
+            ?: header.o("musicVisualHeaderRenderer")
+            ?: header.o("musicResponsiveHeaderRenderer")
+            ?: return null
+        val button2 = holder.o("subscriptionButton2").o("subscribeButtonRenderer")
+        val button1 = holder.o("subscriptionButton").o("subscribeButtonRenderer")
         return button2.o("subscriberCountWithSubscribeText").firstRunText()
             ?: button1.o("longSubscriberCountText").firstRunText()
             ?: button1.o("shortSubscriberCountText").firstRunText()
@@ -284,7 +438,11 @@ object InnertubeParser {
 
     /** "3.4M monthly listeners", off the same header as [subscriberCount]. */
     private fun monthlyListeners(header: JsonElement?): String? =
-        header.o("musicImmersiveHeaderRenderer").o("monthlyListenerCount").firstRunText()
+        (
+            header.o("musicImmersiveHeaderRenderer")
+                ?: header.o("musicVisualHeaderRenderer")
+                ?: header.o("musicResponsiveHeaderRenderer")
+            ).o("monthlyListenerCount").firstRunText()
 
     /**
      * The name the page bills itself under. A track credited to a trio hands
@@ -294,6 +452,9 @@ object InnertubeParser {
     private fun artistName(header: JsonElement?): String? {
         val renderer = header.o("musicImmersiveHeaderRenderer")
             ?: header.o("musicVisualHeaderRenderer")
+            ?: header.o("musicResponsiveHeaderRenderer")
+            ?: header.o("musicDetailHeaderRenderer")
+            ?: header.o("musicHeaderRenderer")
             ?: return null
         return renderer.o("title").runs().takeIf { it.isNotBlank() }
     }
@@ -301,23 +462,35 @@ object InnertubeParser {
     /**
      * The artist's own picture, off whichever header shape came back — the
      * immersive header serves it as `thumbnail`, the visual header as
-     * `foregroundThumbnail` over a banner. Callers that arrive from a track
-     * only know that track's cover art, so this is what a page is meant to
-     * show instead.
+     * `foregroundThumbnail` over a banner, and responsive/detail headers carry
+     * `thumbnail`. Callers that arrive from a track only know that track's cover
+     * art, so this is what a page is meant to show instead.
      */
     private fun artistThumbnail(header: JsonElement?): String? {
         if (header == null) return null
         val immersive = header.o("musicImmersiveHeaderRenderer")
         val visual = header.o("musicVisualHeaderRenderer")
-        val renderer = (
-            immersive.o("thumbnail")
-                ?: visual.o("foregroundThumbnail")
-                ?: visual.o("thumbnail")
-            ).o("musicThumbnailRenderer")
-            // Header shapes drift; fall back to the first image anywhere under
-            // the header rather than to the caller's album art.
-            ?: collectRenderers(header, "musicThumbnailRenderer").firstOrNull()
-        return renderer.o("thumbnail").a("thumbnails").best()
+        val responsive = header.o("musicResponsiveHeaderRenderer")
+        val detail = header.o("musicDetailHeaderRenderer")
+        val plain = header.o("musicHeaderRenderer")
+        val thumbContainer = immersive.o("thumbnail")
+            ?: visual.o("foregroundThumbnail")
+            ?: visual.o("thumbnail")
+            ?: responsive.o("thumbnail")
+            ?: detail.o("thumbnail")
+            ?: plain.o("thumbnail")
+            ?: immersive.o("backgroundThumbnail")
+            ?: responsive.o("backgroundThumbnail")
+        val directRenderer = thumbContainer.o("musicThumbnailRenderer")
+            ?: thumbContainer.o("croppedSquareThumbnailRenderer")
+        val directThumbs = directRenderer.o("thumbnail").a("thumbnails")
+            ?: thumbContainer.o("thumbnail").a("thumbnails")
+        val bestDirect = directThumbs?.best(preferSquare = false)
+        if (!bestDirect.isNullOrBlank()) return bestDirect
+
+        val fallbackRenderer = collectRenderers(header, "musicThumbnailRenderer").firstOrNull()
+            ?: collectRenderers(header, "croppedSquareThumbnailRenderer").firstOrNull()
+        return fallbackRenderer.o("thumbnail").a("thumbnails").best(preferSquare = false)
     }
 
     // ---- Generic / robust ---------------------------------------------------
@@ -470,13 +643,27 @@ object InnertubeParser {
             !it.matches(DURATION) && it.lowercase(Locale.ROOT) !in TYPE_WORDS && !it.matches(TALLY)
         }
 
-        // The artist/album names in the subtitle carry browse endpoints; pull
-        // them out so the long-press menu can open those pages.
-        val credits = creditsOf(
+        // The artist/album names in the subtitle and menu carry browse endpoints;
+        // pull both so search hits keep clickable artist & album metadata.
+        val menuBrowseEndpoints = renderer.o("menu").o("menuRenderer").a("items").orEmpty()
+            .mapNotNull { it.o("menuNavigationItemRenderer")?.o("navigationEndpoint")?.o("browseEndpoint") }
+        val baseCredits = creditsOf(
             columns.flatMap {
                 it.o("musicResponsiveListItemFlexColumnRenderer").o("text").a("runs").orEmpty()
             },
+            menuBrowseEndpoints = menuBrowseEndpoints,
         )
+        val cleanSubtitleParts = parts.filter {
+            !it.matches(DURATION) &&
+                it.lowercase(Locale.ROOT) !in TYPE_WORDS &&
+                !it.matches(TALLY) &&
+                !it.matches(YEAR)
+        }
+        val unlinkedAlbum = if (baseCredits.albumName == null && rowType != "video" && fallback.albumName == null) {
+            // In YTM search rows without a linked album run, subtitle follows: Artist • Album • Duration
+            cleanSubtitleParts.drop(1).firstOrNull()?.takeIf { it.isNotBlank() }
+        } else null
+        val credits = if (unlinkedAlbum != null) baseCredits.copy(albumName = unlinkedAlbum) else baseCredits
         
         var accessibilityArtist: String? = null
         val playLabel = renderer.o("overlay")
@@ -491,8 +678,11 @@ object InnertubeParser {
             }
         }
 
-        val thumbnails = renderer.o("thumbnail").o("musicThumbnailRenderer")
-            .o("thumbnail").a("thumbnails")
+        val thumbContainer = renderer.o("thumbnail")
+        val thumbnails = (
+            thumbContainer.o("musicThumbnailRenderer")
+                ?: thumbContainer.o("croppedSquareThumbnailRenderer")
+            ).o("thumbnail").a("thumbnails")
 
         return Song(
             videoId = videoId,
@@ -545,14 +735,18 @@ object InnertubeParser {
         val subtitle = columns.getOrNull(1)
             .o("musicResponsiveListItemFlexColumnRenderer").o("text").runs()
 
-        val thumbnails = renderer.o("thumbnail").o("musicThumbnailRenderer")
-            .o("thumbnail").a("thumbnails")
+        val thumbContainer = renderer.o("thumbnail")
+        val thumbnails = (
+            thumbContainer.o("musicThumbnailRenderer")
+                ?: thumbContainer.o("croppedSquareThumbnailRenderer")
+            ).o("thumbnail").a("thumbnails")
         return ShelfItem(
             title = title,
             subtitle = subtitle,
             thumbnailUrl = thumbnails.best(),
             videoId = null,
             browseId = browseId,
+            pageType = pageType,
         )
     }
 
@@ -564,7 +758,10 @@ object InnertubeParser {
         val albumName: String? = null,
     )
 
-    private fun creditsOf(runs: List<JsonElement>): Credits {
+    private fun creditsOf(
+        runs: List<JsonElement>,
+        menuBrowseEndpoints: List<JsonObject> = emptyList(),
+    ): Credits {
         var credits = Credits()
         runs.forEach { run ->
             val browse = run.o("navigationEndpoint").o("browseEndpoint")
@@ -576,6 +773,18 @@ object InnertubeParser {
                     credits.copy(artistId = id, artistName = run.s("text"))
                 "ALBUM" in pageType && credits.albumId == null ->
                     credits.copy(albumId = id, albumName = run.s("text"))
+                else -> credits
+            }
+        }
+        menuBrowseEndpoints.forEach { browse ->
+            val id = browse.s("browseId") ?: return@forEach
+            val pageType = browse.o("browseEndpointContextSupportedConfigs")
+                .o("browseEndpointContextMusicConfig").s("pageType").orEmpty()
+            credits = when {
+                "ARTIST" in pageType && credits.artistId == null ->
+                    credits.copy(artistId = id)
+                "ALBUM" in pageType && credits.albumId == null ->
+                    credits.copy(albumId = id)
                 else -> credits
             }
         }
@@ -635,7 +844,7 @@ object InnertubeParser {
      * Every other way into a detail page comes from a card that already carried
      * the name and the cover, so nothing used to have to ask. A YouTube Music
      * link tapped outside the app carries a browse id and nothing else — see
-     * [com.music.bitchord.playback.MusicLink] — and a page with a blank title
+     * [com.music.Gratia.playback.MusicLink] — and a page with a blank title
      * over a track list reads as the app having half-loaded.
      */
     fun parseBrowseHeader(root: JsonElement): BrowseHeader? {
@@ -974,12 +1183,17 @@ object InnertubeParser {
         ) {
             return null
         }
+        val pageType = endpoint.o("browseEndpoint")
+            .o("browseEndpointContextSupportedConfigs")
+            .o("browseEndpointContextMusicConfig")
+            .s("pageType")
         return ShelfItem(
             title = title,
             subtitle = subtitle,
             thumbnailUrl = thumbnails.best(),
             videoId = videoId,
             browseId = resolvedBrowseId,
+            pageType = pageType,
         )
     }
 
@@ -1006,7 +1220,7 @@ object InnertubeParser {
      */
     private val NOT_EDITABLE = listOf("LM", "SE", "RD", "OLAK", "MPRE")
 
-    private val DURATION = Regex("""\d+:\d{2}""")
+    private val DURATION = Regex("""\d+(?::\d{2}){1,2}""")
     private val YEAR = Regex("""\d{4}""")
     /**
      * A counted quantity rather than a name — "12.4M plays", "13 songs",
@@ -1071,7 +1285,21 @@ private fun JsonElement?.firstRunText(): String? =
  * [com.gratia.music.provider.ytmusic.model.artworkAt] — which trades up just as freely
  * as it trades down, and is what the player calls.
  */
-private fun JsonArray?.best(): String? = this?.lastOrNull().s("url")
+private fun JsonArray?.best(preferSquare: Boolean = true): String? {
+    val array = this ?: return null
+    val candidates = array.mapNotNull { elem ->
+        val url = elem.s("url")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        com.gratia.music.artwork.RawThumbnail(
+            url = url,
+            width = elem.s("width")?.toIntOrNull(),
+            height = elem.s("height")?.toIntOrNull(),
+        )
+    }
+    return com.gratia.music.artwork.YouTubeMusicArtworkProvider
+        .selectBestThumbnail(candidates, preferSquare = preferSquare)
+        ?.url
+        ?: this.lastOrNull().s("url")
+}
 
 /**
  * Catalogue art is always square; a music-video upload's thumbnail is
@@ -1079,9 +1307,22 @@ private fun JsonArray?.best(): String? = this?.lastOrNull().s("url")
  * dropped just because the field wasn't present.
  */
 private fun JsonArray?.isNotSquare(): Boolean {
-    val last = this?.lastOrNull()
+    val array = this ?: return false
+    val candidates = array.mapNotNull { elem ->
+        val url = elem.s("url")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        com.gratia.music.artwork.RawThumbnail(
+            url = url,
+            width = elem.s("width")?.toIntOrNull(),
+            height = elem.s("height")?.toIntOrNull(),
+        )
+    }
+    val chosen = com.gratia.music.artwork.YouTubeMusicArtworkProvider
+        .selectBestThumbnail(candidates, preferSquare = true)
+    if (chosen != null) return !chosen.isSquare
+    val last = this.lastOrNull()
     val width = last.s("width")?.toDoubleOrNull() ?: return false
     val height = last.s("height")?.toDoubleOrNull() ?: return false
     if (width <= 0 || height <= 0) return false
     return width / height !in 0.85..1.15
 }
+

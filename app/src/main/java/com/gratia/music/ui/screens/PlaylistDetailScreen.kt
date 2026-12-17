@@ -35,6 +35,11 @@ import com.gratia.music.GratiaApp
 import com.gratia.music.data.model.PlaylistEntity
 import com.gratia.music.data.model.SongEntity
 import com.gratia.music.player.PlayerViewModel
+import com.gratia.music.player.PlaybackOrigin
+import com.gratia.music.ui.components.CollectionArtworkCorner
+import com.gratia.music.ui.components.CollectionDetailActions
+import com.gratia.music.ui.components.CollectionDetailHeader
+import com.gratia.music.ui.components.CollectionDetailHero
 import com.gratia.music.ui.components.CollageArtwork
 import com.gratia.music.ui.components.EmptyStateView
 import com.gratia.music.ui.components.GratiaText
@@ -67,6 +72,7 @@ import androidx.compose.material.icons.filled.CameraAlt
 @Composable
 fun PlaylistDetailScreen(
     playlistId: String,
+    autoOpenAddMusic: Boolean = false,
     playerViewModel: PlayerViewModel,
     onBack: () -> Unit
 ) {
@@ -87,7 +93,9 @@ fun PlaylistDetailScreen(
     var showMenu by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
-    var showAddMusic by remember { mutableStateOf(false) }
+    // Arriving from the create flow (playlist spec 16), Add Music is already
+    // open — the question "what now?" is answered by the screen itself.
+    var showAddMusic by remember { mutableStateOf(autoOpenAddMusic) }
 
     val playlist = playlistFlow ?: return
 
@@ -96,22 +104,21 @@ fun PlaylistDetailScreen(
     ) { uri ->
         uri ?: return@rememberLauncherForActivityResult
         scope.launch {
-            withContext(Dispatchers.IO) {
-                val file = File(context.filesDir, "playlist_cover_${playlist.id}.jpg")
-                try {
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        file.outputStream().use { output ->
-                            input.copyTo(output)
-                        }
-                    }
-                    playlistDao.insertPlaylist(playlist.copy(coverArtUri = file.absolutePath, updatedAt = System.currentTimeMillis()))
-                    withContext(Dispatchers.Main) {
-                        android.widget.Toast.makeText(context, "Cover updated", android.widget.Toast.LENGTH_SHORT).show()
-                    }
-                } catch (e: Exception) {
-                    withContext(Dispatchers.Main) {
-                        android.widget.Toast.makeText(context, "Failed to update cover", android.widget.Toast.LENGTH_SHORT).show()
-                    }
+            val savedPath = com.gratia.music.ui.components.PlaylistCoverStorage
+                .persistCustomCover(context, playlist.id, uri)
+            if (savedPath != null) {
+                playlistDao.insertPlaylist(
+                    playlist.copy(
+                        coverArtUri = savedPath,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                )
+                withContext(Dispatchers.Main) {
+                    android.widget.Toast.makeText(context, "Cover updated", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                withContext(Dispatchers.Main) {
+                    android.widget.Toast.makeText(context, "Failed to update cover", android.widget.Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -122,20 +129,27 @@ fun PlaylistDetailScreen(
     var color2 by remember { mutableStateOf(CoverColorCache.FALLBACK.dominant) }
 
     LaunchedEffect(playlist.coverArtUri, playlistSongs) {
-        if (playlist.coverArtUri != null && File(playlist.coverArtUri).exists()) {
-            val colors = CoverColorCache.getColors(playlist.id, playlist.coverArtUri)
-            color1 = colors.darkMuted
-            color2 = colors.dominant
-        } else if (playlistSongs.isNotEmpty()) {
-            val colors1 = CoverColorCache.getColors(playlistSongs[0].id, playlistSongs[0].coverArtPath)
-            color1 = colors1.darkMuted
-            
-            if (playlistSongs.size > 1) {
-                val colors2 = CoverColorCache.getColors(playlistSongs[1].id, playlistSongs[1].coverArtPath)
-                color2 = colors2.darkMuted
-            } else {
-                color2 = colors1.dominant
+        val resolvedArt = com.gratia.music.ui.components.PlaylistArtworkResolver.resolve(
+            customCoverUri = playlist.coverArtUri,
+            songs = playlistSongs,
+        )
+        when (resolvedArt) {
+            is com.gratia.music.ui.components.PlaylistArtworkSource.CustomCover -> {
+                val colors = CoverColorCache.getColors(playlist.id, resolvedArt.source)
+                color1 = colors.darkMuted
+                color2 = colors.dominant
             }
+            is com.gratia.music.ui.components.PlaylistArtworkSource.Collage -> {
+                val colors1 = CoverColorCache.getColors(playlistSongs.firstOrNull()?.id ?: playlist.id, resolvedArt.songArtworks[0])
+                color1 = colors1.darkMuted
+                if (resolvedArt.songArtworks.size > 1) {
+                    val colors2 = CoverColorCache.getColors(playlistSongs.getOrNull(1)?.id ?: playlist.id, resolvedArt.songArtworks[1])
+                    color2 = colors2.darkMuted
+                } else {
+                    color2 = colors1.dominant
+                }
+            }
+            is com.gratia.music.ui.components.PlaylistArtworkSource.Placeholder -> Unit
         }
     }
 
@@ -180,109 +194,63 @@ fun PlaylistDetailScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding(),
-            contentPadding = PaddingValues(bottom = GratiaTheme.spacing.heroLarge)
+            // The shared inset already carries the navigation bar and the mini
+            // player (insets spec 25) — the last row stays reachable above both,
+            // at every screen height and with either navigation mode.
+            contentPadding = PaddingValues(
+                bottom = com.gratia.music.ui.LocalBottomPadding.current + GratiaTheme.spacing.heroLarge
+            )
         ) {
             item {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(
+                // The same collection header every album uses: centered square
+                // artwork, title, then the song-count/duration line. A custom
+                // playlist cover wins over the collage, exactly as before.
+                val totalDurationMs = playlistSongs.sumOf { it.durationMs.coerceAtLeast(0L) }
+                val minutes = totalDurationMs / (1000 * 60)
+                val countLabel = if (playlistSongs.size == 1) "1 song" else "${playlistSongs.size} songs"
+                val metaText = if (minutes > 0) "$countLabel • $minutes min" else countLabel
+                CollectionDetailHero(
+                    artwork = playlist.coverArtUri,
+                    title = playlist.name,
+                    meta = metaText,
+                    modifier = Modifier.padding(
                         top = 64.dp,
-                        bottom = GratiaTheme.spacing.large,
-                        start = GratiaTheme.spacing.large,
-                        end = GratiaTheme.spacing.large
+                        bottom = GratiaTheme.spacing.large
                     ),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    val paths = playlistSongs.take(4).map { it.coverArtPath }
-                    Box(
-                        modifier = Modifier
-                            .shadow(32.dp, GratiaTheme.shapes.extraLarge, spotColor = GratiaTheme.colors.accent),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (playlist.coverArtUri != null && File(playlist.coverArtUri).exists()) {
-                            AsyncImage(
-                                model = File(playlist.coverArtUri),
-                                contentDescription = "Playlist Cover",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(240.dp)
-                                    .clip(RoundedCornerShape(24.dp))
+                    artworkOverride = {
+                        Box(
+                            modifier = Modifier
+                                .shadow(32.dp, GratiaTheme.shapes.extraLarge, spotColor = GratiaTheme.colors.accent),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            com.gratia.music.ui.components.PlaylistArtwork(
+                                playlist = playlist,
+                                songs = playlistSongs,
+                                size = 240.dp,
+                                cornerRadius = CollectionArtworkCorner,
+                                sizePx = com.gratia.music.ui.components.LARGE_ARTWORK_PX,
                             )
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .size(240.dp)
-                                    .clip(RoundedCornerShape(24.dp))
-                                    .background(
-                                        Brush.linearGradient(
-                                            colors = listOf(
-                                                animatedColor1,
-                                                animatedColor2
-                                            )
-                                        )
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.QueueMusic,
-                                    contentDescription = "Playlist",
-                                    tint = Color.White.copy(alpha = 0.8f),
-                                    modifier = Modifier.size(80.dp)
-                                )
-                            }
                         }
-                        
                     }
-                    
-                    Spacer(Modifier.height(GratiaTheme.spacing.large))
-                    
-                    GratiaText(
-                        text = playlist.name,
-                        style = GratiaTheme.typography.largeTitle,
-                        color = GratiaTheme.colors.textPrimary,
-                        modifier = Modifier.fillMaxWidth(),
-                        textAlign = TextAlign.Center
-                    )
-                    
-                    val totalDurationMs = playlistSongs.sumOf { it.durationMs }
-                    val minutes = totalDurationMs / (1000 * 60)
-                    GratiaText(
-                        text = "${playlistSongs.size} songs • $minutes min",
-                        style = GratiaTheme.typography.caption,
-                        color = GratiaTheme.colors.textSecondary,
-                        modifier = Modifier.fillMaxWidth().padding(top = GratiaTheme.spacing.small),
-                        textAlign = TextAlign.Center
-                    )
-                    
-                    Spacer(Modifier.height(GratiaTheme.spacing.large))
-                    
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(GratiaTheme.spacing.medium)
-                    ) {
-                        GratiaButton(
-                            text = "Play",
-                            icon = Icons.Default.PlayArrow,
-                            onClick = { if (playlistSongs.isNotEmpty()) playerViewModel.playSong(playlistSongs.first(), playlistSongs) },
-                            modifier = Modifier.weight(1f),
-                            backgroundColor = GratiaTheme.colors.surface,
-                            contentColor = GratiaTheme.colors.textPrimary
-                        )
-                        
-                        GratiaButton(
-                            text = "Shuffle",
-                            icon = Icons.Default.Shuffle,
-                            onClick = { 
-                                if (playlistSongs.isNotEmpty()) {
-                                    playerViewModel.toggleShuffle()
-                                    playerViewModel.playSong(playlistSongs.random(), playlistSongs)
-                                }
-                            },
-                            modifier = Modifier.weight(1f),
-                            backgroundColor = GratiaTheme.colors.surface,
-                            contentColor = GratiaTheme.colors.textPrimary
-                        )
-                    }
-                }
+                )
+
+                Spacer(Modifier.height(GratiaTheme.spacing.mediumLarge))
+
+                CollectionDetailActions(
+                    onPlay = {
+                        if (playlistSongs.isNotEmpty()) {
+                            playerViewModel.playSong(playlistSongs.first(), playlistSongs, PlaybackOrigin.PLAYLIST, contextTitle = playlist.name)
+                        }
+                    },
+                    onShuffle = if (playlistSongs.isNotEmpty()) {
+                        {
+                            playerViewModel.toggleShuffle()
+                            playerViewModel.playSong(playlistSongs.random(), playlistSongs, PlaybackOrigin.PLAYLIST, contextTitle = playlist.name)
+                        }
+                    } else null
+                )
+
+                Spacer(Modifier.height(GratiaTheme.spacing.mediumSmall))
             }
 
             if (playlistSongs.isEmpty()) {
@@ -304,35 +272,17 @@ fun PlaylistDetailScreen(
                         isPlaying = currentSong?.id == song.id && isPlaying,
                         isSelectionMode = isSelectionMode,
                         isSelected = selectedIds.contains(song.id),
-                        onPlay = { playerViewModel.playSong(song, playlistSongs) },
+                        onPlay = { playerViewModel.playSong(song, playlistSongs, PlaybackOrigin.PLAYLIST, contextTitle = playlist.name) },
                         onLongPress = { selectionManager.startSelection(song.id) },
                         onToggleSelection = { selectionManager.toggle(song.id) },
-                        modifier = Modifier.padding(horizontal = GratiaTheme.spacing.large)
+                        modifier = Modifier.padding(horizontal = GratiaTheme.spacing.small)
                     )
                 }
             }
         }
 
-        // Top Bar Overlay
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = GratiaTheme.spacing.medium, vertical = GratiaTheme.spacing.medium),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            GratiaIconButton(
-                icon = Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = "Back",
-                onClick = onBack,
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(GratiaTheme.colors.surface),
-                tint = GratiaTheme.colors.textSecondary
-            )
-            
+        // Top Bar Overlay — the same single back control as every collection.
+        CollectionDetailHeader(onBack = onBack) {
             Box {
                 GratiaIconButton(
                     icon = Icons.Default.MoreVert,
@@ -348,7 +298,7 @@ fun PlaylistDetailScreen(
                 DropdownMenu(
                     expanded = showMenu,
                     onDismissRequest = { showMenu = false },
-                    modifier = Modifier.background(GratiaTheme.colors.surface)
+                    modifier = Modifier.background(com.gratia.music.ui.glass.LiquidGlassOverlayContainerColor(GratiaTheme.colors.surface))
                 ) {
                     DropdownMenuItem(
                         text = { GratiaText("Add Music", style = GratiaTheme.typography.body, color = GratiaTheme.colors.textPrimary) },
@@ -423,6 +373,7 @@ fun PlaylistDetailScreen(
     if (showAddMusic) {
         com.gratia.music.ui.components.AddMusicSheet(
             playlistId = playlist.id,
+            playlistName = playlist.name,
             onDismiss = { showAddMusic = false }
         )
     }
@@ -474,7 +425,7 @@ fun PlaylistDetailScreen(
                     Text("Cancel", color = GratiaTheme.colors.textSecondary)
                 }
             },
-            containerColor = GratiaTheme.colors.surface
+            containerColor = com.gratia.music.ui.glass.LiquidGlassOverlayContainerColor(GratiaTheme.colors.surface)
         )
     }
 
@@ -487,6 +438,9 @@ fun PlaylistDetailScreen(
                 TextButton(
                     onClick = {
                         scope.launch {
+                            withContext(Dispatchers.IO) {
+                                com.gratia.music.ui.components.PlaylistCoverStorage.deleteCovers(context, playlist.id)
+                            }
                             playlistDao.deletePlaylist(playlist)
                             withContext(Dispatchers.Main) { 
                                 android.widget.Toast.makeText(context, "Playlist deleted", android.widget.Toast.LENGTH_SHORT).show()
@@ -503,7 +457,7 @@ fun PlaylistDetailScreen(
                     Text("Cancel", color = GratiaTheme.colors.textSecondary)
                 }
             },
-            containerColor = GratiaTheme.colors.surface
+            containerColor = com.gratia.music.ui.glass.LiquidGlassOverlayContainerColor(GratiaTheme.colors.surface)
         )
     }
 }

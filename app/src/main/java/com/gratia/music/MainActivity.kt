@@ -1,5 +1,6 @@
 package com.gratia.music
 
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -17,9 +18,15 @@ import com.gratia.music.ui.theme.GratiaTheme
 
 class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
-        installSplashScreen()
+        // One splash, and it is the system's: the Gratia-branded launch screen
+        // (Theme.Gratia.Splash) is held until the app is actually ready to draw
+        // its first frame. There is no second, in-app logo overlay any more.
+        val splashScreen = installSplashScreen()
+        var appReady = false
+        splashScreen.setKeepOnScreenCondition { !appReady }
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        preferHighestRefreshRateMode()
 
         setContent {
             val context = LocalContext.current
@@ -34,9 +41,31 @@ class MainActivity : FragmentActivity() {
                 Surface(
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    GratiaAppRoot()
+                    GratiaAppRoot(onReady = { appReady = true })
                 }
             }
         }
     }
-}
+
+    private fun preferHighestRefreshRateMode() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        runCatching {
+            val activeDisplay = display ?: return
+            val currentMode = activeDisplay.mode ?: return
+            val bestHighRefreshMode = activeDisplay.supportedModes
+                .filter {
+                    it.physicalWidth == currentMode.physicalWidth &&
+                        it.physicalHeight == currentMode.physicalHeight
+                }
+                .maxByOrNull { it.refreshRate }
+                ?: return
+            if (bestHighRefreshMode.modeId != currentMode.modeId &&
+                bestHighRefreshMode.refreshRate > currentMode.refreshRate
+            ) {
+                window.attributes = window.attributes.apply {
+                    preferredDisplayModeId = bestHighRefreshMode.modeId
+                }
+            }
+        }
+    }
+}

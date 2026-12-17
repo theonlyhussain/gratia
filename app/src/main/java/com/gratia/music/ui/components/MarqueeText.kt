@@ -29,17 +29,22 @@ fun MarqueeText(
     color: Color = GratiaTheme.colors.textPrimary,
     textAlign: TextAlign? = null
 ) {
+    val isTabActive = com.gratia.music.ui.LocalIsTabActive.current
     Text(
         text = text,
-        modifier = modifier.basicMarquee(
-            iterations = Int.MAX_VALUE,
-            spacing = MarqueeSpacing(32.dp),
-            initialDelayMillis = 1500
-        ),
+        modifier = if (isTabActive) {
+            modifier.basicMarquee(
+                iterations = Int.MAX_VALUE,
+                spacing = MarqueeSpacing(32.dp),
+                initialDelayMillis = 1500
+            )
+        } else {
+            modifier
+        },
         color = color,
         style = style,
         textAlign = textAlign,
         maxLines = 1,
-        overflow = TextOverflow.Clip // basicMarquee handles the overflow, clipping prevents ellipsis
+        overflow = if (isTabActive) TextOverflow.Clip else TextOverflow.Ellipsis
     )
 }

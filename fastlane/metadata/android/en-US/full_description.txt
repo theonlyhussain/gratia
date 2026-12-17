@@ -1,10 +1,15 @@
-Gratia is a modern, meticulously crafted music player focused on fluid playback, stunning UI, and an ad-free listening experience.
+Gratia is a modern, open-source Android music player built for responsive playback, expressive design, and ad-free listening across both online catalogs and your local audio library.
 
-Features
+Key Features
 
-- Immersive Aesthetic: Edge-to-edge player, dynamic backgrounds based on cover art, smooth spring animations, and a pixel-perfect Dark/AMOLED theme.
-- Synced Lyrics Engine: Kinetic scrolling synced LRC lyrics overlay directly on the player, with a built-in lyrics editor and formatting tools.
-- "Recommended For You": Personalized listening suggestions powered by local listening history and high-res artist imagery pulled dynamically via the Deezer API.
-- Gapless Crossfade: Custom dual-engine ExoPlayer implementation for seamless, DJ-style crossfading between tracks.
-- Automated Metadata: Automatically fetches beautiful cover art and ID3 metadata (including genres) via Deezer API to keep your library pristine.
-- Absolute Privacy: Complete offline listening capability and strict zero data tracking. Your music is yours.
+- Online & Local Music in One Place: Search and stream tracks online alongside MP3, FLAC, AAC, WAV, and other audio already stored on your device.
+- Multi-Source Synced Lyrics: Automatic lookup across multiple lyrics providers supporting word-by-word, syllable-timed, and line-synced LRC/TTML lyrics depending on track availability, plus timing offset controls, translation/romanization support when provided, and a built-in manual lyrics editor.
+- Continuous Fluid Player: Gesture-driven mini-player to expanded-player transitions with dynamically colored album artwork backgrounds, smooth animations, queue reordering, and reduced-motion support.
+- Gapless & Crossfade Playback: Powered by AndroidX Media3 / ExoPlayer with configurable crossfade transitions, built-in equalizer, sleep timer, AutoPlay radio, and native Android media output routing.
+- Offline Downloads: Save online tracks persistently to device storage with background download progress, notifications, cancellation, and offline library playback.
+- Discovery, Library & Profiles: Personalized Home shelves, Browse by moods and genres, rich Artist and Album pages, playlists with persistent custom artwork, Listening History, and local profile customization.
+- Optional Liquid Glass (Android 12+): Toggle hardware-accelerated refractive Liquid Glass surfaces alongside crisp Light, Dark, and AMOLED themes.
+
+Privacy & Transparency
+
+Gratia contains no ads, no ad trackers, and requires no Gratia account. Online playback, metadata enrichment, cover art, and lyrics queries connect directly to public providers, while your library, playlists, listening stats, and downloads remain stored locally on your device.

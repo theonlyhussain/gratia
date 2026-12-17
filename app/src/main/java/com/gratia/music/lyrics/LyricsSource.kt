@@ -1,56 +1,85 @@
 package com.gratia.music.lyrics
 
 /**
- * The databases [LyricsRepository] can ask, in the order it asks them.
+ * The ten lyrics providers supported by Gratia, declared in exact default priority.
  *
- * Exposed in Settings because the trade-offs are real and personal: one of
- * these is geoblocked in some countries, another runs on volunteer mirrors
- * that come and go, and all of them are third-party services being reached on
- * the user's connection. Anyone who would rather not talk to a given one
- * should be able to say so.
+ * Word- and syllable-timed sources lead the chain; [LyricsRepository] selects the
+ * highest-priority valid word/syllable-synced match across the chain, keeping the
+ * highest-priority valid line-synced match only as a fallback when no provider
+ * supplies usable word timings.
  */
 enum class LyricsSource(
+    val id: String,
     val label: String,
     val detail: String,
-    /** Whether it can return per-word timings, or only whole lines. */
+    /** Whether this provider is capable of returning word or syllable timings. */
     val wordSynced: Boolean,
 ) {
-    // Declaration order is the default priority — [AppSettings.lyricsSourceOrder]
-    // and [AppSettings.lyricsSources] both fall back to [LyricsSource.entries]
-    // verbatim, so this list *is* the out-of-the-box experience.
-    LYRICS_PLUS(
-        label = "LyricsPlus",
-        detail = "Syllable by syllable, on community mirrors",
+    LRC_RED(
+        id = "lrc_red",
+        label = "lrc.red",
+        detail = "Apple Music TTML by ISRC or validated recording search",
         wordSynced = true,
     ),
-    PAXSENIX(
-        label = "PaxSenix",
-        detail = "Apple Music timings again, on a second host",
+    BINI_LYRICS(
+        id = "binilyrics",
+        label = "BiniLyrics",
+        detail = "TTML matched by recording ISRC or metadata",
         wordSynced = true,
     ),
     BETTER_LYRICS(
+        id = "betterlyrics",
         label = "BetterLyrics",
-        detail = "Apple Music timings, word by word",
+        detail = "Word and syllable TTML timings via BetterLyrics",
         wordSynced = true,
     ),
-    SIMP_MUSIC(
-        label = "SimpMusic",
-        detail = "Matched on the video, so never the wrong edit",
+    BETTER_LYRICS_PORTATO(
+        id = "betterlyrics_portato",
+        label = "BetterLyrics Portato",
+        detail = "QQ Music karaoke timings via BetterLyrics Portato",
         wordSynced = true,
+    ),
+    LYRICS_PLUS(
+        id = "lyricsplus",
+        label = "LyricsPlus",
+        detail = "Syllable-by-syllable JSON across community mirrors",
+        wordSynced = true,
+    ),
+    UNISON(
+        id = "unison",
+        label = "Unison",
+        detail = "Community TTML and LRC contributions",
+        wordSynced = true,
+    ),
+    YOUTUBE_CAPTIONS(
+        id = "youtube_captions",
+        label = "YouTube captions",
+        detail = "Timed caption cues for the exact playing video",
+        wordSynced = false,
+    ),
+    YOUTUBE_MUSIC(
+        id = "youtube_music",
+        label = "YouTube Music",
+        detail = "Timed lyrics from the playing track's Lyrics tab",
+        wordSynced = false,
     ),
     KUGOU(
+        id = "kugou",
         label = "KuGou",
-        detail = "Whole lines, strong outside the English catalogue",
+        detail = "Line-synced LRC matched by track hash and duration",
         wordSynced = false,
     ),
     LRCLIB(
+        id = "lrclib",
         label = "LRCLIB",
-        detail = "Whole lines only, and always up",
+        detail = "Final community line-synced LRC fallback",
         wordSynced = false,
-    ),
-    MUSIXMATCH(
-        label = "Musixmatch",
-        detail = "Whole lines, from the biggest lyrics database there is",
-        wordSynced = false,
-    ),
+    );
+
+    companion object {
+        val offered: List<LyricsSource> = entries
+
+        fun byId(id: String?): LyricsSource? =
+            id?.let { needle -> entries.firstOrNull { it.id.equals(needle, ignoreCase = true) || it.label.equals(needle, ignoreCase = true) } }
+    }
 }

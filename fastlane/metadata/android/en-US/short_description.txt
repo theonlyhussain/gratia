@@ -1,1 +1,1 @@
-A modern, local-first Android music player focused on fluid UI and privacy.
+Ad-free Android music player for streaming, local files, and synced lyrics.

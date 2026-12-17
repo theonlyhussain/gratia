@@ -31,6 +31,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import com.gratia.music.ui.glass.GlassPreset
+import com.gratia.music.ui.glass.LocalLiquidGlassState
+import com.gratia.music.ui.glass.liquidGlassChrome
 
 @Composable
 fun AppleLargeTitleHeader(
@@ -46,19 +49,47 @@ fun AppleLargeTitleHeader(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.Bottom
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier.weight(1f, fill = false),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             if (onBack != null) {
-                IconButton(onClick = onBack, modifier = Modifier.size(36.dp).padding(end = 8.dp)) {
-                    Icon(androidx.compose.material.icons.Icons.AutoMirrored.Filled.ArrowBack, "Back")
+                if (LocalLiquidGlassState.current.isActive) {
+                    Box(
+                        modifier = Modifier
+                            .padding(end = 10.dp)
+                            .size(36.dp)
+                            .liquidGlassChrome(
+                                shape = CircleShape,
+                                preset = GlassPreset.HEADER_CONTROL,
+                                useBackdropCapture = false,
+                            )
+                            .clickable(onClick = onBack),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back",
+                            tint = GratiaTheme.colors.textPrimary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                } else {
+                    IconButton(onClick = onBack, modifier = Modifier.size(36.dp).padding(end = 8.dp)) {
+                        Icon(androidx.compose.material.icons.Icons.AutoMirrored.Filled.ArrowBack, "Back")
+                    }
                 }
             }
             Text(
                 text = title,
                 style = GratiaTheme.typography.largeTitle,
-                color = GratiaTheme.colors.textPrimary
+                color = GratiaTheme.colors.textPrimary,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             )
         }
         if (action != null) {
+            Spacer(Modifier.width(12.dp))
             action()
         }
     }

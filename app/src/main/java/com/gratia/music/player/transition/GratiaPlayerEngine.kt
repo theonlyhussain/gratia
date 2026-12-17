@@ -31,11 +31,13 @@ import android.os.Build
 import androidx.media3.common.TrackSelectionParameters
 // Gratia imports
 import com.gratia.music.audio.EqualizerManager
+import com.gratia.music.player.PlaybackDataSources
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -56,6 +58,19 @@ class GratiaPlayerEngine(
 ) {
     companion object {
         private const val TAG = "GratiaPlayerEngine"
+
+        /**
+         * Process-wide handle on the live engine, for components outside the
+         * service that must reach it synchronously — the only one is
+         * [com.gratia.music.player.PlayerManager] cancelling a scheduled
+         * crossfade the moment the listener manually picks a different track
+         * (old audio stops now; the pre-buffered cargo belongs to the replaced
+         * track). Set in [initialize]; absent before the service starts, and
+         * every caller tolerates that.
+         */
+        @Volatile
+        var hook: GratiaPlayerEngine? = null
+            private set
     }
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
@@ -67,6 +82,54 @@ class GratiaPlayerEngine(
     private lateinit var playerB: ExoPlayer
 
     private val onPlayerSwappedListeners = mutableListOf<(Player) -> Unit>()
+    private val onTrackTransitionedListeners = mutableListOf<(String) -> Unit>()
+
+    /**
+     * Supplies the media item that should crossfade in after the current one.
+     *
+     * The engine cannot work this out for itself. Gratia's playback keeps one
+     * MediaItem in the player at a time — [com.gratia.music.player.PlayerManager]
+     * resolves a stream and sets that track as it starts — so the player's own
+     * timeline has nothing after the current item, and every timeline-derived
+     * "next" is empty. Asking Gratia's queue is the only answer that is ever
+     * right.
+     *
+     * Implementation lives in the playback service so the engine stays free of
+     * app-layer dependencies. Returning null means "there is genuinely nothing
+     * next", which cancels the transition rather than guessing.
+     */
+    fun interface NextItemProvider {
+        suspend fun nextMediaItemAfter(currentMediaId: String): MediaItem?
+    }
+
+    private var nextItemProvider: NextItemProvider? = null
+
+    fun setNextItemProvider(provider: NextItemProvider?) {
+        nextItemProvider = provider
+    }
+
+    /** The next track, resolved and ready to hand to [prepareNext]. */
+    suspend fun resolveNextMediaItem(currentMediaId: String): MediaItem? =
+        nextItemProvider?.nextMediaItemAfter(currentMediaId)
+
+    /**
+     * Notified with the media id the engine has advanced onto. Gratia's queue
+     * state follows this, because a crossfade changes the track without the app
+     * ever issuing a play command.
+     */
+    fun addTrackTransitionedListener(listener: (String) -> Unit) {
+        synchronized(onTrackTransitionedListeners) {
+            if (!onTrackTransitionedListeners.contains(listener)) {
+                onTrackTransitionedListeners.add(listener)
+            }
+        }
+    }
+
+    fun removeTrackTransitionedListener(listener: (String) -> Unit) {
+        synchronized(onTrackTransitionedListeners) {
+            onTrackTransitionedListeners.remove(listener)
+        }
+    }
 
     // Active Audio Session ID Flow — used for equalizer re-attachment
     private val _activeAudioSessionId = MutableStateFlow(0)
@@ -78,6 +141,9 @@ class GratiaPlayerEngine(
     private var isFocusLossPause = false
 
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        if (isReleased || !::playerA.isInitialized || !::playerB.isInitialized) {
+            return@OnAudioFocusChangeListener
+        }
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS -> {
                 Log.d(TAG, "AudioFocus LOSS. Pausing both players.")
@@ -122,16 +188,33 @@ class GratiaPlayerEngine(
     }
 
     fun addPlayerSwapListener(listener: (Player) -> Unit) {
-        onPlayerSwappedListeners.add(listener)
+        synchronized(onPlayerSwappedListeners) {
+            if (!onPlayerSwappedListeners.contains(listener)) {
+                onPlayerSwappedListeners.add(listener)
+            }
+        }
     }
 
     fun removePlayerSwapListener(listener: (Player) -> Unit) {
-        onPlayerSwappedListeners.remove(listener)
+        synchronized(onPlayerSwappedListeners) {
+            onPlayerSwappedListeners.remove(listener)
+        }
     }
 
     /** The master player instance that should be connected to the MediaSession. */
     val masterPlayer: Player
         get() = playerA
+
+    @Volatile
+    private var preferredAudioDevice: android.media.AudioDeviceInfo? = null
+
+    fun setPreferredAudioDevice(device: android.media.AudioDeviceInfo?) {
+        preferredAudioDevice = device
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            if (::playerA.isInitialized) playerA.setPreferredAudioDevice(device)
+            if (::playerB.isInitialized) playerB.setPreferredAudioDevice(device)
+        }
+    }
 
     fun isTransitionRunning(): Boolean = transitionRunning || transitionJob?.isActive == true
 
@@ -151,6 +234,7 @@ class GratiaPlayerEngine(
 
         playerA = buildPlayer(handleAudioFocus = false)
         playerB = buildPlayer(handleAudioFocus = false)
+        hook = this
 
         playerA.addListener(masterPlayerListener)
 
@@ -192,16 +276,19 @@ class GratiaPlayerEngine(
     private fun buildPlayer(
         handleAudioFocus: Boolean,
     ): ExoPlayer {
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 30_000, 1_500, 2_500)
-            .setPrioritizeTimeOverSizeThresholds(true)
-            .build()
+        val loadControl = PlaybackEnginePolicy.buildLoadControl()
 
-        // Create high-fidelity audio sink
+        // High-latency hardware offload & unrequested float AudioTracks cause ~1s
+        // AudioFlinger/DSP ring flushes on lyric and progress seeks; default to
+        // low-latency PCM and enable float output strictly on explicit USB float routes.
         val audioSink = DefaultAudioSink.Builder(context)
-            .setEnableFloatOutput(true) // Crucial to prevent down-conversion of 24/32 bit to 16 bit PCM
-            .setEnableAudioTrackPlaybackParams(false) // Prevent sonic artifacts from speed algorithms
-            .setAudioOffloadSupportProvider(DefaultAudioOffloadSupportProvider(context)) // Enable offloading queries
+            .setEnableFloatOutput(
+                PlaybackEnginePolicy.resolveFloatOutputEnabled(
+                    requestedMode = com.gratia.music.player.AudioOutputPolicy.OutputPcmMode.PCM_16,
+                    preferredDevice = preferredAudioDevice,
+                ),
+            )
+            .setEnableAudioTrackPlaybackParams(false)
             .build()
 
         val renderersFactory = object : DefaultRenderersFactory(context) {
@@ -234,11 +321,16 @@ class GratiaPlayerEngine(
             .setUsage(C.USAGE_MEDIA)
             .build()
 
+        // Every read the player makes goes through the shared chain — ranged
+        // fetches, and the per-request headers of whichever client minted the
+        // URL. Without it a stream resolves fine and then trickles in at
+        // playback speed, which is heard as silence. See [PlaybackDataSources].
         val mediaSourceFactory = DefaultMediaSourceFactory(context)
+            .setDataSourceFactory(PlaybackDataSources.create(context))
 
         val trackSelector = DefaultTrackSelector(context)
         val audioOffloadPreferences = AudioOffloadPreferences.Builder()
-            .setAudioOffloadMode(AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED)
+            .setAudioOffloadMode(PlaybackEnginePolicy.audioOffloadMode())
             .setIsGaplessSupportRequired(true)
             .build()
         trackSelector.parameters = trackSelector.buildUponParameters()
@@ -253,6 +345,7 @@ class GratiaPlayerEngine(
                 setAudioAttributes(audioAttributes, handleAudioFocus)
                 setHandleAudioBecomingNoisy(true)
                 setWakeMode(C.WAKE_MODE_LOCAL)
+                preferredAudioDevice?.let { setPreferredAudioDevice(it) }
                 playWhenReady = false
             }
     }
@@ -290,8 +383,14 @@ class GratiaPlayerEngine(
      * Sets volume to 0 and pauses, ready for the crossfade transition.
      */
     fun prepareNext(mediaItem: MediaItem, startPositionMs: Long = 0L) {
+        if (isReleased || !::playerA.isInitialized || !::playerB.isInitialized) return
         try {
-            Log.d(TAG, "prepareNext called for ${mediaItem.mediaId}")
+            Log.d(
+                TAG,
+                "CROSSFADE_PREPARE next=${mediaItem.mediaId} " +
+                    "outgoing=${playerA.currentMediaItem?.mediaId ?: "none"} " +
+                    "playerAState=${playerA.playbackState} position=${playerA.currentPosition}"
+            )
             playerB.stop()
             playerB.clearMediaItems()
             playerB.playWhenReady = false
@@ -304,9 +403,9 @@ class GratiaPlayerEngine(
                 playerB.seekTo(0)
             }
             playerB.pause()
-            Log.d(TAG, "Player B prepared, paused, volume=0")
+            Log.d(TAG, "CROSSFADE_READY next=${mediaItem.mediaId} state=${playerB.playbackState} volume=0")
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to prepare next player", e)
+            Log.e(TAG, "CROSSFADE_ERROR stage=prepare ${e.message}")
         }
     }
 
@@ -314,10 +413,16 @@ class GratiaPlayerEngine(
      * Cancels any pending transition and resets Player B.
      */
     fun cancelNext() {
+        val wasRunning = isTransitionRunning()
         transitionJob?.cancel()
+        transitionJob = null
         transitionRunning = false
-        if (::playerB.isInitialized && playerB.mediaItemCount > 0) {
-            Log.d(TAG, "Cancelling next player")
+        if (wasRunning) Log.d(TAG, "CROSSFADE_CANCELLED")
+        if (isReleased) return
+        if (::playerB.isInitialized && (playerB.mediaItemCount > 0 || playerB.isPlaying)) {
+            Log.d(TAG, "CROSSFADE_CANCEL next=${playerB.currentMediaItem?.mediaId}")
+            playerB.volume = 0f
+            playerB.pause()
             playerB.stop()
             playerB.clearMediaItems()
         }
@@ -332,22 +437,51 @@ class GratiaPlayerEngine(
      */
     @Synchronized
     fun performTransition(durationMs: Int) {
+        if (isReleased || !::playerA.isInitialized || !::playerB.isInitialized) return
         if (isTransitionRunning()) {
             Log.w(TAG, "Ignoring duplicate transition request; a transition is already active.")
             return
         }
+
+        Log.d(
+            TAG,
+            "CROSSFADE_TRIGGER durationMs=$durationMs " +
+                "outgoing=${playerA.currentMediaItem?.mediaId ?: "none"} " +
+                "incoming=${playerB.currentMediaItem?.mediaId ?: "none"} " +
+                "position=${playerA.currentPosition} trackDuration=${playerA.duration}",
+        )
 
         transitionRunning = true
         transitionJob = scope.launch {
             try {
                 performOverlapTransition(durationMs)
             } catch (_: CancellationException) {
-                Log.d(TAG, "Transition cancelled before completion.")
+                Log.d(TAG, "CROSSFADE_CANCELLED stage=fade")
+                if (!isReleased) {
+                    if (::playerA.isInitialized) {
+                        playerA.volume = 1f
+                        setPauseAtEndOfMediaItems(false)
+                    }
+                    if (::playerB.isInitialized) {
+                        playerB.volume = 0f
+                        playerB.pause()
+                        playerB.stop()
+                        playerB.clearMediaItems()
+                    }
+                }
             } catch (e: Exception) {
-                Log.e(TAG, "Error performing transition", e)
-                playerA.volume = 1f
-                setPauseAtEndOfMediaItems(false)
-                playerB.stop()
+                Log.e(TAG, "CROSSFADE_ERROR stage=fade ${e.message}", e)
+                if (!isReleased) {
+                    if (::playerA.isInitialized) {
+                        playerA.volume = 1f
+                        setPauseAtEndOfMediaItems(false)
+                    }
+                    if (::playerB.isInitialized) {
+                        playerB.volume = 0f
+                        playerB.pause()
+                        playerB.stop()
+                    }
+                }
             } finally {
                 transitionRunning = false
             }
@@ -365,10 +499,14 @@ class GratiaPlayerEngine(
      */
     private suspend fun performOverlapTransition(durationMs: Int) {
         if (playerB.mediaItemCount == 0) {
+            Log.w(TAG, "CROSSFADE_CANCEL reason=incoming_not_prepared")
             playerA.volume = 1f
             setPauseAtEndOfMediaItems(false)
             return
         }
+
+        val outgoingMediaId = playerA.currentMediaItem?.mediaId
+        val incomingMediaIdForLog = playerB.currentMediaItem?.mediaId
 
         val outgoingPlayer = playerA
         val incomingPlayer = playerB
@@ -410,6 +548,20 @@ class GratiaPlayerEngine(
             futureToTransfer.add(outgoingPlayer.getMediaItemAt(i))
         }
 
+        if (incomingPlayer.playbackState == Player.STATE_IDLE) {
+            incomingPlayer.prepare()
+        }
+
+        var readinessChecks = 0
+        val maxReadinessChecks = 120
+        while (!isReleased && incomingPlayer.playbackState == Player.STATE_BUFFERING && readinessChecks < maxReadinessChecks) {
+            delay(25)
+            readinessChecks++
+        }
+        if (isReleased) return
+
+        val incomingReady = incomingPlayer.playbackState == Player.STATE_READY
+
         incomingPlayer.repeatMode = outgoingPlayer.repeatMode
         incomingPlayer.shuffleModeEnabled = outgoingPlayer.shuffleModeEnabled
         incomingPlayer.playbackParameters = outgoingPlayer.playbackParameters
@@ -424,10 +576,35 @@ class GratiaPlayerEngine(
 
         incomingPlayer.seekTo(incomingQueueIndex, 0)
 
+        var isFading = false
+        if (incomingReady) {
+            // Start silent incoming playback before swapping masterPlayer so MediaSession never observes
+            // playWhenReady == false during the swap (which would drop foreground service status in background).
+            incomingPlayer.volume = 0f
+            outgoingPlayer.volume = 1f
+            incomingPlayer.playWhenReady = true
+            incomingPlayer.play()
+
+            var playChecks = 0
+            val maxPlayChecks = 80
+            while (!isReleased && !incomingPlayer.isPlaying && playChecks < maxPlayChecks) {
+                delay(25)
+                playChecks++
+            }
+            if (isReleased) return
+            if (incomingPlayer.isPlaying) {
+                isFading = true
+            }
+        } else {
+            incomingPlayer.volume = 1f
+            incomingPlayer.playWhenReady = true
+        }
+
         outgoingPlayer.removeListener(masterPlayerListener)
 
         playerA = incomingPlayer
         playerB = outgoingPlayer
+        Log.d(TAG, "CROSSFADE_SWAP outgoing=$outgoingMediaId incoming=$incomingMediaIdForLog")
 
         playerB.pauseAtEndOfMediaItems = true
         playerA.pauseAtEndOfMediaItems = false
@@ -437,45 +614,27 @@ class GratiaPlayerEngine(
             requestAudioFocus()
         }
 
-        onPlayerSwappedListeners.forEach { it(playerA) }
+        val swapListeners = synchronized(onPlayerSwappedListeners) { onPlayerSwappedListeners.toList() }
+        swapListeners.forEach { it(playerA) }
+
+        // The app's queue has no idea it changed tracks: nothing asked it to.
+        // Reporting the incoming media id is how the mini player, the expanded
+        // player and AutoPlay follow a crossfade instead of describing the
+        // previous song until the next command.
+        val transitionListeners = synchronized(onTrackTransitionedListeners) { onTrackTransitionedListeners.toList() }
+        incomingMediaIdForLog?.let { id ->
+            transitionListeners.forEach { listener ->
+                runCatching { listener(id) }
+            }
+        }
 
         _activeAudioSessionId.value = playerA.audioSessionId
 
-        if (playerA.playbackState == Player.STATE_IDLE) {
-            playerA.prepare()
-        }
-
-        var readinessChecks = 0
-        val maxReadinessChecks = 120
-        while (playerA.playbackState == Player.STATE_BUFFERING && readinessChecks < maxReadinessChecks) {
-            delay(25)
-            readinessChecks++
-        }
-
-        val incomingReady = playerA.playbackState == Player.STATE_READY
-        var isFading = false
-
-        if (incomingReady) {
-            playerA.volume = 0f
-            playerB.volume = 1f
+        if (isFading) {
             if (!playerB.isPlaying && playerB.playbackState == Player.STATE_READY) {
                 playerB.play()
             }
-
-            playerA.playWhenReady = true
-            playerA.play()
-
-            var playChecks = 0
-            val maxPlayChecks = 80
-            while (!playerA.isPlaying && playChecks < maxPlayChecks) {
-                delay(25)
-                playChecks++
-            }
-
-            if (playerA.isPlaying) {
-                isFading = true
-                delay(75)
-            }
+            delay(75)
         }
 
         if (isFading) {
@@ -483,10 +642,17 @@ class GratiaPlayerEngine(
             val stepMs = 16L
             val startTime = android.os.SystemClock.elapsedRealtime()
             var elapsed = 0L
+            var lastLoggedBucket = -1
+
+            Log.d(
+                TAG,
+                "CROSSFADE_START outgoing=$outgoingMediaId incoming=$incomingMediaIdForLog " +
+                    "duration=${duration}ms outgoingPlaying=${playerB.isPlaying} incomingPlaying=${playerA.isPlaying}",
+            )
 
             while (elapsed <= duration) {
                 val progress = (elapsed.toFloat() / duration).coerceIn(0f, 1f)
-                
+
                 // Equal-Power Crossfade Curve
                 // Using sine/cosine maintains constant acoustic energy: sin^2(x) + cos^2(x) = 1
                 val theta = progress * (Math.PI / 2.0)
@@ -496,7 +662,31 @@ class GratiaPlayerEngine(
                 playerA.volume = volIn
                 playerB.volume = volOut.coerceIn(0f, 1f)
 
+                // A few progress points, not one per frame: 60 log lines a
+                // second is its own performance problem.
+                val bucket = (progress * 4).toInt()
+                if (bucket != lastLoggedBucket) {
+                    lastLoggedBucket = bucket
+                    Log.d(
+                        TAG,
+                        "CROSSFADE_PROGRESS ${(progress * 100).toInt()}% " +
+                            "in=$volIn out=$volOut outgoingPlaying=${playerB.isPlaying} incomingPlaying=${playerA.isPlaying}",
+                    )
+                    Log.d(TAG, "CROSSFADE_IN volume=$volIn incoming#$incomingMediaIdForLog")
+                    Log.d(TAG, "CROSSFADE_OUT volume=$volOut outgoing#$outgoingMediaId")
+                }
+
                 if (playerA.playbackState == Player.STATE_ENDED || playerB.playbackState == Player.STATE_ENDED) {
+                    Log.w(TAG, "CROSSFADE_SHORT track ended mid-fade; completing immediately")
+                    break
+                }
+
+                // The listener paused. Finish now and cut the outgoing audio,
+                // rather than leaving the previous song playing on underneath a
+                // paused screen — the old track fading out is only acceptable
+                // while something is meant to be heard.
+                if (!playerA.playWhenReady) {
+                    Log.d(TAG, "CROSSFADE_CANCELLED reason=paused_during_fade")
                     break
                 }
 
@@ -504,6 +694,7 @@ class GratiaPlayerEngine(
                 elapsed = android.os.SystemClock.elapsedRealtime() - startTime
             }
         } else {
+            Log.w(TAG, "CROSSFADE_DEGRADED reason=incoming_never_started — cutting over instead")
             playerA.volume = 1f
             if (playerA.playbackState == Player.STATE_READY) {
                 playerA.play()
@@ -518,6 +709,7 @@ class GratiaPlayerEngine(
         playerB.pause()
         playerB.stop()
         playerB.clearMediaItems()
+        Log.d(TAG, "CROSSFADE_COMPLETE now=${playerA.currentMediaItem?.mediaId} masterState=${playerA.playbackState}")
 
         try {
             playerB.seekTo(0)
@@ -525,22 +717,88 @@ class GratiaPlayerEngine(
             playerB.setPlaybackParameters(playerB.playbackParameters)
         } catch (e: Exception) {
             playerB.release()
-            playerB = buildPlayer(
-                handleAudioFocus = false,
-            )
+            if (!isReleased) {
+                playerB = buildPlayer(
+                    handleAudioFocus = false,
+                )
+            }
         }
     }
 
     fun release() {
-        setPauseAtEndOfMediaItems(false)
-        transitionJob?.cancel()
-        abandonAudioFocus()
-        if (::playerA.isInitialized) {
-            playerA.removeListener(masterPlayerListener)
-            playerA.release()
-        }
-        if (::playerB.isInitialized) playerB.release()
+        if (isReleased) return
         isReleased = true
+        transitionJob?.cancel()
+        transitionJob = null
+        transitionRunning = false
+        scope.cancel()
+        runCatching { setPauseAtEndOfMediaItems(false) }
+        runCatching { abandonAudioFocus() }
+        if (::playerA.isInitialized) {
+            runCatching { playerA.removeListener(masterPlayerListener) }
+            runCatching { playerA.release() }
+        }
+        if (::playerB.isInitialized) {
+            runCatching { playerB.release() }
+        }
+        synchronized(onPlayerSwappedListeners) { onPlayerSwappedListeners.clear() }
+        synchronized(onTrackTransitionedListeners) { onTrackTransitionedListeners.clear() }
+        nextItemProvider = null
+        if (hook === this) hook = null
         Log.d(TAG, "GratiaPlayerEngine released.")
     }
+}
+
+/**
+ * Buffer, back-buffer, offload, and float-output configuration shared between both
+ * ExoPlayer instances in [GratiaPlayerEngine]. Keeping a 15s back-buffer with low
+ * playback/rebuffer watermarks and disabling DSP hardware offload avoids the ~1s mute
+ * window when seeking synced lyrics while remaining safe for [com.gratia.music.player.AudioOutputPolicy].
+ */
+internal object PlaybackEnginePolicy {
+    const val MIN_BUFFER_MS = 15_000
+    const val MAX_BUFFER_MS = 30_000
+    const val BUFFER_FOR_PLAYBACK_MS = 500
+    const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 900
+    const val BACK_BUFFER_DURATION_MS = 15_000
+    const val RETAIN_BACK_BUFFER_FROM_KEYFRAME = true
+
+    fun isHardwareOffloadEnabled(): Boolean = false
+
+    fun audioOffloadMode(): Int =
+        if (isHardwareOffloadEnabled()) {
+            AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED
+        } else {
+            AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED
+        }
+
+    fun resolveFloatOutputEnabled(
+        requestedMode: com.gratia.music.player.AudioOutputPolicy.OutputPcmMode,
+        preferredDevice: android.media.AudioDeviceInfo?,
+    ): Boolean {
+        val isPreferredUsbRoute = preferredDevice != null && (
+            preferredDevice.type == android.media.AudioDeviceInfo.TYPE_USB_DEVICE ||
+                preferredDevice.type == android.media.AudioDeviceInfo.TYPE_USB_HEADSET ||
+                (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+                    preferredDevice.type == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET)
+            )
+        val advertisesPcmFloat = preferredDevice != null &&
+            preferredDevice.encodings.contains(android.media.AudioFormat.ENCODING_PCM_FLOAT)
+        return com.gratia.music.player.AudioOutputPolicy.shouldUseFloatOutput(
+            requestedMode = requestedMode,
+            isPreferredUsbRoute = isPreferredUsbRoute,
+            advertisesPcmFloat = advertisesPcmFloat,
+        )
+    }
+
+    fun buildLoadControl(): DefaultLoadControl = DefaultLoadControl.Builder()
+        .setBufferDurationsMs(
+            MIN_BUFFER_MS,
+            MAX_BUFFER_MS,
+            BUFFER_FOR_PLAYBACK_MS,
+            BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
+        )
+        .setBackBuffer(BACK_BUFFER_DURATION_MS, RETAIN_BACK_BUFFER_FROM_KEYFRAME)
+        .setPrioritizeTimeOverSizeThresholds(true)
+        .build()
 }

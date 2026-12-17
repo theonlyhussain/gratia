@@ -2,12 +2,19 @@ package com.gratia.music.data.model
 
 import androidx.room.Entity
 import androidx.room.PrimaryKey
+import kotlinx.serialization.Serializable
 import java.util.UUID
 
 /**
  * Core song entity stored in Room.
  * Supports local device storage and future cloud providers.
+ *
+ * The entity is also [Serializable]: the persisted playback snapshot carries
+ * whole rows (not just ids), so a cold start can restore a track — with its
+ * source type, local URI, artwork and remote identity — without depending on
+ * the row still existing in Room.
  */
+@Serializable
 @Entity(tableName = "songs")
 data class SongEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
@@ -52,12 +59,20 @@ data class SongEntity(
     val providerArtistId: String? = null,
     val providerAlbumId: String? = null,
     val artworkUrl: String? = null,
+    /** JSON-encoded array of individual artist names when structured credits were supplied (v19). */
+    val artistNamesJson: String? = null,
+    /** JSON-encoded array of corresponding remote artist channel IDs paired with [artistNamesJson] (v19). */
+    val providerArtistIdsJson: String? = null,
     
     // Audio quality metadata — added in v2
     val format: String? = null,
     val bitrate: Int? = null,
     val sampleRate: Int? = null,
     val fileSizeBytes: Long? = null,
+    
+    // Download Status
+    val isDownloaded: Boolean = false,
+    val downloadPath: String? = null,
 
     // Legacy fields preserved for backward compatibility until UI rewrite
     val coverArtPath: String? = null,

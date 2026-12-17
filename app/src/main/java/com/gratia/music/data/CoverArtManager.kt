@@ -16,32 +16,49 @@ import kotlin.math.min
 object CoverArtManager {
 
     private const val COVERS_DIR = "covers"
-    private const val MAX_SIZE = 1024
-    private const val JPEG_QUALITY = 85
+    private const val MAX_SIZE = 2400
+    private const val JPEG_QUALITY = 95
+
+    /**
+     * Extract raw embedded cover bytes from an audio file without decoding/recompressing.
+     */
+    fun extractEmbeddedCoverBytes(context: Context, audioUri: Uri): ByteArray? {
+        return com.gratia.music.artwork.LocalArtworkProvider.extractEmbeddedBytes(
+            context = context,
+            localUri = audioUri.toString(),
+            localPath = null,
+        )
+    }
 
     /**
      * Extract embedded album artwork from an audio file.
      * Returns null if no embedded art exists or extraction fails.
      */
     fun extractEmbeddedCover(context: Context, audioUri: Uri): Bitmap? {
+        val artBytes = extractEmbeddedCoverBytes(context, audioUri) ?: return null
         return try {
-            val retriever = MediaMetadataRetriever()
-            retriever.setDataSource(context, audioUri)
-            val artBytes = retriever.embeddedPicture
-            retriever.release()
-            if (artBytes != null) {
-                BitmapFactory.decodeByteArray(artBytes, 0, artBytes.size)
-            } else {
-                null
-            }
-        } catch (e: Exception) {
+            BitmapFactory.decodeByteArray(artBytes, 0, artBytes.size)
+        } catch (_: Exception) {
             null
         }
     }
 
     /**
-     * Save a bitmap as cover art for a song.
-     * Resizes to max 1024x1024, center-cropped square, saved as JPEG.
+     * Stores raw image bytes losslessly when <= 2400px, preserving native PNG/JPEG/WebP quality.
+     */
+    fun saveRawCoverBytes(context: Context, songId: String, bytes: ByteArray): String? {
+        if (bytes.isEmpty()) return null
+        val coversDir = File(context.filesDir, COVERS_DIR)
+        return kotlinx.coroutines.runBlocking {
+            com.gratia.music.artwork.ArtworkResolver.default.cacheManager
+                .saveRawArtworkFile(coversDir, songId, bytes)
+                ?.file
+                ?.absolutePath
+        }
+    }
+
+    /**
+     * Save a bitmap as cover art for a song (high-res up to 2400px, quality 95).
      * Returns the absolute file path of the saved cover.
      */
     fun saveCoverToInternal(context: Context, songId: String, bitmap: Bitmap): String {
@@ -63,11 +80,14 @@ object CoverArtManager {
     }
 
     /**
-     * Copy a user-selected image from a content URI and save as cover art.
-     * Returns the absolute file path of the saved cover, or null on failure.
+     * Copy a user-selected image from a content URI without lossy downscaling.
      */
     fun copyCoverFromUri(context: Context, songId: String, imageUri: Uri): String? {
         return try {
+            val bytes = context.contentResolver.openInputStream(imageUri)?.use { it.readBytes() }
+            if (bytes != null && bytes.isNotEmpty()) {
+                saveRawCoverBytes(context, songId, bytes)?.let { return it }
+            }
             val inputStream = context.contentResolver.openInputStream(imageUri) ?: return null
             val bitmap = BitmapFactory.decodeStream(inputStream)
             inputStream.close()

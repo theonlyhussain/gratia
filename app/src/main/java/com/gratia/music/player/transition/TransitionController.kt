@@ -51,7 +51,10 @@ class TransitionController(
     private var transitionListener: Player.Listener? = null
     private var transitionSchedulerJob: Job? = null
     private var transitionCompletionWatchJob: Job? = null
+    private var swapFollowUpJob: Job? = null
     private var currentObservedPlayer: Player? = null
+    @Volatile
+    private var isReleased = false
     private var scheduleGeneration: Long = 0L
     private var currentState: TransitionState = TransitionState.IDLE
     private var completionListener: TransitionListener? = null
@@ -102,13 +105,14 @@ class TransitionController(
     }
 
     private fun watchForTransitionCompletion(generation: Long) {
+        if (isReleased) return
         transitionCompletionWatchJob?.cancel()
         transitionCompletionWatchJob = scope.launch {
-            while (isActive && engine.isTransitionRunning()) {
+            while (!isReleased && isActive && engine.isTransitionRunning()) {
                 delay(100)
             }
 
-            if (isActive && generation == scheduleGeneration) {
+            if (!isReleased && isActive && generation == scheduleGeneration) {
                 setState(TransitionState.IDLE)
             }
         }
@@ -128,20 +132,22 @@ class TransitionController(
 
     /** Re-attaches the listener when GratiaPlayerEngine swaps players */
     private val swapListener: (Player) -> Unit = { newPlayer ->
-        Log.d(TAG, "Controller detected player swap. Moving listener.")
-        transitionListener?.let { listener ->
-            currentObservedPlayer?.removeListener(listener)
-            currentObservedPlayer = newPlayer
-            newPlayer.addListener(listener)
+        if (!isReleased) {
+            Log.d(TAG, "Controller detected player swap. Moving listener.")
+            transitionListener?.let { listener ->
+                currentObservedPlayer?.let { prev -> runCatching { prev.removeListener(listener) } }
+                currentObservedPlayer = newPlayer
+                newPlayer.addListener(listener)
 
-            scope.launch {
-                // Wait for the active transition to finish completely before scheduling the next one
-                while (currentState == TransitionState.TRANSITIONING || engine.isTransitionRunning()) {
-                    delay(100)
-                }
-                
-                if (newPlayer.isPlaying) {
-                    newPlayer.currentMediaItem?.let { scheduleTransitionFor(it) }
+                swapFollowUpJob?.cancel()
+                swapFollowUpJob = scope.launch {
+                    // Wait for the active transition to finish completely before scheduling the next one
+                    while (!isReleased && isActive && (currentState == TransitionState.TRANSITIONING || engine.isTransitionRunning())) {
+                        delay(100)
+                    }
+                    if (!isReleased && isActive && newPlayer.isPlaying) {
+                        newPlayer.currentMediaItem?.let { scheduleTransitionFor(it) }
+                    }
                 }
             }
         }
@@ -152,7 +158,7 @@ class TransitionController(
      * Should be called once after the engine is initialized.
      */
     fun initialize() {
-        if (transitionListener != null) return
+        if (isReleased || transitionListener != null) return
 
         Log.d(TAG, "Initializing TransitionController...")
 
@@ -267,37 +273,42 @@ class TransitionController(
                 setState(TransitionState.IDLE)
                 return@launch
             }
-            
-            // Use ExoPlayer's timeline to get the next track correctly (respects shuffle mode)
-            val currentWindowIndex = player.currentMediaItemIndex
-            val timeline = player.currentTimeline
-            
-            if (timeline.isEmpty || currentWindowIndex == C.INDEX_UNSET) {
-                Log.d(TAG, "Timeline is empty or current index is unset. No transition.")
+
+            // Crossfade switched off: stop here, before anything is resolved.
+            // Preparing a stream that will never be overlapped is a network
+            // round trip spent on nothing.
+            if (crossfadeDurationMs <= 0) {
+                Log.d(TAG, "CROSSFADE_DISABLED by settings")
                 engine.cancelNext()
+                engine.setPauseAtEndOfMediaItems(false)
+                setState(TransitionState.IDLE)
                 return@launch
             }
-            
-            val nextIndex = timeline.getNextWindowIndex(
-                currentWindowIndex,
-                repeatMode,
-                player.shuffleModeEnabled
-            )
-            
-            Log.d(TAG, "Current index: $currentWindowIndex, Next index (shuffle-aware): $nextIndex, Shuffle enabled: ${player.shuffleModeEnabled}")
 
-            // Resolve the next media item based on repeat mode and timeline
-            val nextMediaItem = when {
-                repeatMode == Player.REPEAT_MODE_ONE -> currentMediaItem
-                nextIndex != C.INDEX_UNSET -> player.getMediaItemAt(nextIndex)
-                else -> null
+            // Where the next track comes from.
+            //
+            // Not the player's timeline. Gratia keeps one MediaItem in the
+            // player at a time — PlayerManager resolves each stream as the track
+            // starts — so `timeline.getNextWindowIndex` always answered
+            // INDEX_UNSET here, `nextMediaItem` was always null, and this method
+            // returned at the branch below on every single track. That is the
+            // whole of why crossfade produced no audible transition: it never
+            // ran. The next track is a question about the queue, so it is asked
+            // of the queue.
+            Log.d(TAG, "CROSSFADE_NEXT_PREPARE current=${currentMediaItem.mediaId}")
+            val nextMediaItem = try {
+                engine.resolveNextMediaItem(currentMediaItem.mediaId)
+            } catch (e: Exception) {
+                Log.w(TAG, "CROSSFADE_ERROR stage=resolve_next ${e.message}")
+                null
             }
 
             if (nextMediaItem == null) {
-                Log.d(TAG, "No next track (repeat=$repeatMode). No transition.")
+                Log.d(TAG, "CROSSFADE_CANCEL reason=no_next_track repeat=$repeatMode")
                 if (currentState != TransitionState.TRANSITIONING) {
                     engine.cancelNext()
                 }
+                engine.setPauseAtEndOfMediaItems(false)
                 setState(TransitionState.IDLE)
                 return@launch
             }
@@ -324,13 +335,6 @@ class TransitionController(
             Log.d(TAG, "Preparing next track: ${nextMediaItem.mediaId}")
             setState(TransitionState.PREPARING)
             engine.prepareNext(nextMediaItem)
-
-            if (crossfadeDurationMs <= 0) {
-                Log.d(TAG, "Crossfade disabled by user settings.")
-                engine.setPauseAtEndOfMediaItems(false)
-                setState(TransitionState.IDLE)
-                return@launch
-            }
 
             // Wait for track duration to become available
             var duration = player.duration
@@ -429,10 +433,11 @@ class TransitionController(
 
         // Check if crossfade is globally enabled
         if (this.crossfadeDurationMs <= 0) {
-            Log.d(TAG, "Crossfade globally disabled. Skipping seek transition handling.")
             engine.cancelNext()
-            engine.setPauseAtEndOfMediaItems(false)
-            setState(TransitionState.IDLE)
+            if (currentState != TransitionState.IDLE) {
+                engine.setPauseAtEndOfMediaItems(false)
+                setState(TransitionState.IDLE)
+            }
             return
         }
 
@@ -468,18 +473,22 @@ class TransitionController(
     }
 
     fun cancelPendingTransition() {
+        if (isReleased) return
         Log.d(TAG, "cancelPendingTransition requested")
         invalidateScheduledTransitions()
         transitionSchedulerJob?.cancel()
         transitionCompletionWatchJob?.cancel()
+        swapFollowUpJob?.cancel()
         engine.cancelNext()
         setState(TransitionState.IDLE)
     }
 
     fun setManualTransitioning() {
+        if (isReleased) return
         Log.d(TAG, "setManualTransitioning requested")
         invalidateScheduledTransitions()
         transitionSchedulerJob?.cancel()
+        swapFollowUpJob?.cancel()
         
         setState(TransitionState.TRANSITIONING)
         watchForTransitionCompletion(scheduleGeneration)
@@ -489,12 +498,17 @@ class TransitionController(
      * Releases the controller, removing all listeners and cancelling jobs.
      */
     fun release() {
+        if (isReleased) return
+        isReleased = true
         Log.d(TAG, "Releasing controller.")
         invalidateScheduledTransitions()
         transitionSchedulerJob?.cancel()
         transitionCompletionWatchJob?.cancel()
+        swapFollowUpJob?.cancel()
         engine.removePlayerSwapListener(swapListener)
-        transitionListener?.let { currentObservedPlayer?.removeListener(it) }
+        transitionListener?.let { listener ->
+            currentObservedPlayer?.let { prev -> runCatching { prev.removeListener(listener) } }
+        }
         transitionListener = null
         currentObservedPlayer = null
         scope.cancel()

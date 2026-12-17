@@ -75,7 +75,7 @@ import java.util.Locale
  */
 object StreamResolver {
 
-    private const val TAG = "BitChord"
+    private const val TAG = "Gratia"
     private val httpClient = okhttp3.OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
@@ -199,18 +199,20 @@ object StreamResolver {
                 // down produces no line at all, so an extraction killed by a
                 // single hung call looks like an extraction that was slow for
                 // no reason. Named here, then rethrown unchanged.
+                val safeUrl = request.url().substringBefore('?')
                 Log.w(
                     TAG,
                     "extractor fetch FAILED after ${SystemClock.elapsedRealtime() - requestStart}ms " +
-                        "${request.httpMethod()} ${request.url()}: ${e.javaClass.simpleName}: ${e.message}",
+                        "${request.httpMethod()} $safeUrl: ${e.javaClass.simpleName}: ${e.message}",
                 )
                 throw e
             }
             val took = SystemClock.elapsedRealtime() - requestStart
+            val safeUrl = request.url().substringBefore('?')
             if (took > SLOW_FETCH_MS) {
-                Log.w(TAG, "extractor fetch ${took}ms ${request.httpMethod()} ${request.url()}")
+                Log.w(TAG, "extractor fetch ${took}ms ${request.httpMethod()} $safeUrl")
             } else {
-                Log.d(TAG, "extractor fetch ${took}ms ${request.httpMethod()} ${request.url()}")
+                Log.d(TAG, "extractor fetch ${took}ms ${request.httpMethod()} $safeUrl")
             }
             if (response.code == 429) {
                 response.close()
@@ -309,10 +311,11 @@ object StreamResolver {
      * starting a track, and ExoPlayer asks again for every re-open: each seek
      * outside the buffer, and each range the cache fills in.
      */
-    suspend fun resolve(videoId: String): String {
+    suspend fun resolve(videoId: String, maxKbps: Int = Int.MAX_VALUE): String {
         init
 
-        recent[videoId]
+        val cacheKey = cacheKey(videoId, maxKbps)
+        recent[cacheKey]
             ?.takeIf { SystemClock.elapsedRealtime() - it.at < URL_TTL_MS }
             ?.let { return it.url }
 
@@ -321,12 +324,42 @@ object StreamResolver {
         // See [rememberUnplayable] for why this is the fix for "stuck loading".
         unplayableReason(videoId)?.let { throw PermanentlyUnplayableException(it) }
 
-        val stream = coalescedResolve(videoId)
+        val stream = coalescedResolve(videoId, maxKbps)
 
-        // The container carries no bitrate field, so this is the only place the
-        // NerdStats removed
-        remember(videoId, stream.url)
+        remember(videoId, maxKbps, stream)
         return stream.url
+    }
+
+    /**
+     * As [resolve], but carrying what the format behind the URL turned out to
+     * be — mime type and bitrate, which playback-only callers don't need but
+     * the provider's [PlaybackSource] records for downloads, quality selection,
+     * and metadata.
+     */
+    suspend fun resolveFull(videoId: String, maxKbps: Int = Int.MAX_VALUE): Stream {
+        init
+
+        val cacheKey = cacheKey(videoId, maxKbps)
+        recent[cacheKey]
+            ?.takeIf { SystemClock.elapsedRealtime() - it.at < URL_TTL_MS }
+            ?.let { resolved ->
+                return Stream(resolved.url, kbps = resolved.kbps, mimeType = resolved.mimeType)
+            }
+
+        unplayableReason(videoId)?.let { throw PermanentlyUnplayableException(it) }
+
+        val stream = coalescedResolve(videoId, maxKbps)
+        remember(videoId, maxKbps, stream)
+        return stream
+    }
+
+    /**
+     * Drops any cached URL for [videoId] across all quality buckets so the next
+     * resolve walks the clients again. Called when a stream that was proven
+     * good is refused mid-play (HTTP 403).
+     */
+    fun forget(videoId: String) {
+        recent.keys.removeAll { it == videoId || it.startsWith("$videoId@") }
     }
 
     /**
@@ -337,7 +370,7 @@ object StreamResolver {
      * it apart from a failure worth retrying, and the layers in between are
      * ExoPlayer's: a load error carries whatever exception it was given and
      * nothing else, so the distinction has to travel in the type. See
-     * [PlaybackService][com.music.bitchord.playback.PlaybackService]'s load-error
+     * [PlaybackService][com.music.Gratia.playback.PlaybackService]'s load-error
      * policy and `recoverFrom`.
      */
     class PermanentlyUnplayableException(reason: String) : IOException(reason)
@@ -414,41 +447,25 @@ object StreamResolver {
      *
      * Parented to [resolverScope] rather than the caller's own coroutine, so
      * that a caller giving up on its own timeout — see
-     * [PlaybackService][com.music.bitchord.playback.PlaybackService] —
+     * [PlaybackService][com.music.Gratia.playback.PlaybackService] —
      * cancels only its own wait, not the walk a second caller may still be
      * waiting on. Being parented elsewhere is also why the walk has to be told
      * whose it is — [TrackLog.about] — rather than inheriting it: this is the
      * single largest producer of lines in the log, and every one of them was
      * previously filed against whatever happened to be playing while the walk
      * ran, which for read-ahead is the track before this one.
-     */    private suspend fun coalescedResolve(videoId: String): Stream {
-        inFlight[videoId]?.let { return it.await() }
-        // Started lazily so that losing the race below costs nothing: the walk
-        // that gets discarded has not run a line, so cancelling it fires no
-        // requests and leaves no half-finished deferred behind.
-        val walk = resolverScope.async(kotlinx.coroutines.CoroutineName(videoId), start = CoroutineStart.LAZY) {
-            resolveUncached(videoId)
+     */    private suspend fun coalescedResolve(videoId: String, maxKbps: Int): Stream {
+        val key = cacheKey(videoId, maxKbps)
+        inFlight[key]?.let { return it.await() }
+        val walk = resolverScope.async(kotlinx.coroutines.CoroutineName(key), start = CoroutineStart.LAZY) {
+            resolveUncached(videoId, maxKbps)
         }
-        val running = inFlight.putIfAbsent(videoId, walk)
+        val running = inFlight.putIfAbsent(key, walk)
         if (running != null) {
             walk.cancel()
             return running.await()
         }
-        // Unregistered by the walk's own completion rather than by the awaiter,
-        // which is the difference between coalescing and only appearing to.
-        //
-        // This used to be `try { deferred.await() } finally { inFlight.remove }`,
-        // and the finally is the bug: the walk is parented to [resolverScope]
-        // precisely so a caller giving up does not kill it, so a caller that
-        // gives up — which is every read-ahead resolve the queue moves past, and
-        // every [PlaybackService] resolve that hits its own timeout — took the
-        // still-running walk out of the map on its way out. The next caller then
-        // found nothing in flight and started a second full walk against the
-        // same videoId, which is exactly what the logs show: two overlapping
-        // resolves for one track, 4472ms and 4620ms, 2.8s of them concurrent,
-        // each paying for the other's round trips. The doc comment above
-        // promised one walk per videoId and the finally guaranteed the opposite.
-        walk.invokeOnCompletion { inFlight.remove(videoId, walk) }
+        walk.invokeOnCompletion { inFlight.remove(key, walk) }
         walk.start()
         return walk.await()
     }
@@ -457,14 +474,14 @@ object StreamResolver {
 
     private val resolverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private suspend fun resolveUncached(videoId: String): Stream {
+    private suspend fun resolveUncached(videoId: String, maxKbps: Int): Stream {
         val resolveStart = SystemClock.elapsedRealtime()
         val stream = try {
-            timed("$videoId playerStream") { playerStream(videoId, ::rankForPlayback) }
-                ?: timed("$videoId authenticatedWebRemixStream") { authenticatedWebRemixStream(videoId, ::rankForPlayback) }
+            timed("$videoId playerStream") { playerStream(videoId, { rankForPlayback(it, maxKbps) }) }
+                ?: timed("$videoId authenticatedWebRemixStream") { authenticatedWebRemixStream(videoId, { rankForPlayback(it, maxKbps) }) }
                 ?: run {
                     Log.w(TAG, "every player client failed for $videoId; falling back to extraction")
-                    timed("$videoId newPipeStream") { newPipeStream(videoId, ::pickForQuality) }
+                    timed("$videoId newPipeStream") { newPipeStream(videoId, { pickForQuality(it, maxKbps) }) }
                 }
         } catch (e: CancellationException) {
             throw e
@@ -686,28 +703,18 @@ object StreamResolver {
      *   [DownloadQuality][com.gratia.music.provider.ytmusic.settings.DownloadQuality].
      *   Passed in rather than read here so that one download resolves at one
      *   bitrate: a setting changed mid-fetch, or a re-resolve after a refusal
-     *   (see [Downloader.fetch][com.music.bitchord.download.Downloader.fetch]),
+     *   (see [Downloader.fetch][com.music.Gratia.download.Downloader.fetch]),
      *   must not splice two different renditions into one file.
      */
-    suspend fun resolveForDownload(videoId: String, maxKbps: Int): Stream {
-        val stream = downloadStream(videoId, maxKbps)
-        // Belt and braces on the one invariant the media store enforces for us,
-        // and enforces badly: everything in [downloadStream] selects for MP4,
-        // and this is where a format that somehow slipped through says so in a
-        // sentence rather than three frames away as an insert failure.
-        check(stream.downloadExtension == "m4a") { "Can't save ${stream.mimeType} — try again" }
-        return stream
-    }
+    suspend fun resolveForDownload(videoId: String, maxKbps: Int): Stream =
+        downloadStream(videoId, maxKbps)
 
     private suspend fun downloadStream(videoId: String, maxKbps: Int): Stream =
         withContext(kotlinx.coroutines.CoroutineName(videoId)) {
             init
 
-            // Whether any client offered AAC at all, as distinct from whether one
-            // could be turned into a working URL. Those are different failures and
-            // only one of them is worth telling someone to try again about: a track
-            // no client has an MP4 for will not have one in five minutes either,
-            // while an MP4 that won't probe is a bad afternoon on Google's side.
+            // Whether any client offered a playable audio format at all, as
+            // distinct from whether one could be turned into a working URL.
             var offered = false
 
             repeat(DOWNLOAD_ATTEMPTS) { attempt ->
@@ -718,29 +725,33 @@ object StreamResolver {
                 // across attempts would make every attempt after the first a
                 // no-op.
                 val responses = mutableMapOf<PlayerClient, JsonObject>()
+                // Prefer AAC-in-MP4 first (clean MediaStore Music/Gratia export and universal playback),
+                // reusing the exact same fetched client responses for Opus/WebM fallback if no AAC works.
                 playerStream(
                     videoId,
                     { response -> pickAac(response, maxKbps).also { if (it.isNotEmpty()) offered = true } },
+                    responses,
+                )?.let { return@withContext it }
+
+                playerStream(
+                    videoId,
+                    { response -> rankForPlayback(response, maxKbps).also { if (it.isNotEmpty()) offered = true } },
                     responses,
                 )?.let { return@withContext it }
             }
 
             // Not "try again later" — every client being refused at once is a state
             // that lasts hours, and it is precisely the state [resolve] extracts its
-            // way out of. Still asking for MP4, because this is still a download:
-            // the failsafe is a different route to the bytes, not a licence to
-            // fetch a container that cannot then be saved.
-            Log.w(TAG, "no client minted a usable MP4 URL for $videoId; extracting")
+            // way out of. Prefer M4A first, then fall back to any playable audio stream.
+            Log.w(TAG, "no client minted a usable download URL for $videoId; extracting")
             runCatching {
                 newPipeStream(videoId) { candidates ->
-                    // Capped the same way [pickAac] is, off the same setting, or
-                    // the failsafe would quietly hand back a rendition the user
-                    // said they didn't want to keep.
-                    underCeiling(candidates.filter { it.second.isM4a }, maxKbps)
+                    (underCeiling(candidates.filter { it.second.isM4a }, maxKbps)
+                        ?: underCeiling(candidates, maxKbps))
                         ?.also { offered = true }
                 }
             }.onSuccess { return@withContext it }
-                .onFailure { Log.w(TAG, "extraction found no MP4 for $videoId: ${it.message}") }
+                .onFailure { Log.w(TAG, "extraction found no audio for $videoId: ${it.message}") }
 
             if (offered) error("Couldn't reach a downloadable copy just now — try again")
             error("No downloadable audio for this track")
@@ -1007,68 +1018,50 @@ object StreamResolver {
      * A list rather than a single pick because unlocking can fail per format —
      * see [playerStream] and [streamUrl].
      */
-    private fun rankForPlayback(response: JsonObject): List<Audio> =
-        rankByQuality(audioFormats(response), 160)
+    private fun rankForPlayback(response: JsonObject, maxKbps: Int): List<Audio> =
+        rankByQuality(audioFormats(response), maxKbps)
 
-    /**
-     * [candidates] in the order they are worth attempting: the highest at or
-     * under [maxKbps] first and the rest of the ladder descending from it, then
-     * anything above the ceiling ascending — because a rung over budget still
-     * beats no audio at all, and the cheapest such rung is the least wrong.
-     *
-     * Unciphered formats are preferred within a bitrate tie, and moved ahead of
-     * ciphered ones outright once the signature solver has been found broken:
-     * a ciphered format is then not merely more expensive, it is unplayable, and
-     * ordering it first would spend the client's turn on a certainty. See
-     * [onSignatureSolverBroken].
-     */
     private fun rankByQuality(candidates: List<Audio>, maxKbps: Int): List<Audio> {
-        val order = compareByDescending<Audio> { it.url != null }
-        val (withinBudget, overBudget) = candidates.partition { it.kbps <= maxKbps }
-        val ranked = withinBudget.sortedWith(compareByDescending<Audio> { it.kbps }.then(order)) +
-            overBudget.sortedWith(compareBy<Audio> { it.kbps }.then(order))
-        return if (signatureSolverBroken) ranked.sortedWith(order) else ranked
+        val ordered = selectOrderedIndicesByQuality(
+            bitrates = candidates.map { it.kbps },
+            isDirect = candidates.map { it.url != null },
+            maxKbps = maxKbps,
+            solverBroken = signatureSolverBroken,
+        )
+        return ordered.map { candidates[it] }
     }
 
-    /**
-     * What a download wants: the best AAC at or under the download setting's
-     * own ceiling.
-     *
-     * MP4 rather than the better codec because it is the only container the
-     * media store will accept for the audio collection — see
-     * [resolveForDownload].
-     *
-     * The ceiling comes in as an argument rather than being read here, and it is
-     * a different setting from the one [rankForPlayback] reads. The quality
-     * ceilings budget a *stream* — bytes spent again on every replay of a track
-     * being listened to — and a file saved to the device is the opposite case:
-     * paid for once, kept, played from disk forever after. Capping a permanent
-     * artefact at whichever network happened to be in hand would bake a
-     * temporary decision into it, so a download is capped by a decision made
-     * about downloads, or not at all.
-     */
+    internal fun selectOrderedIndicesByQuality(
+        bitrates: List<Int>,
+        isDirect: List<Boolean>,
+        maxKbps: Int,
+        solverBroken: Boolean = false,
+    ): List<Int> {
+        val knownIndices = bitrates.indices.filter { bitrates[it] > 0 }
+        val unknownIndices = bitrates.indices.filter { bitrates[it] <= 0 }
+        val directOrder = compareByDescending<Int> { isDirect[it] }
+
+        val (withinBudget, overBudget) = knownIndices.partition { bitrates[it] <= maxKbps }
+        val rankedKnown = withinBudget.sortedWith(compareByDescending<Int> { bitrates[it] }.then(directOrder)) +
+            overBudget.sortedWith(compareBy<Int> { bitrates[it] }.then(directOrder))
+        val ranked = rankedKnown + unknownIndices.sortedWith(directOrder)
+        return if (solverBroken) ranked.sortedWith(directOrder) else ranked
+    }
+
     private fun pickAac(response: JsonObject, maxKbps: Int): List<Audio> =
         rankByQuality(audioFormats(response).filter { it.isAac }, maxKbps)
 
     private fun JsonObject.str(key: String): String? = this[key]?.jsonPrimitive?.content
 
-    /**
-     * Highest stream at or under the ceiling set for the connection in use; if
-     * everything is above it (e.g. Low on a track that only has 130kbps+), take
-     * the cheapest available rather than failing.
-     */
-    private fun <T> pickForQuality(candidates: List<Pair<Int, T>>): T? =
-        underCeiling(candidates, 160)
+    private fun <T> pickForQuality(candidates: List<Pair<Int, T>>, maxKbps: Int): T? =
+        underCeiling(candidates, maxKbps)
 
-    /**
-     * Highest of [candidates] at or under [maxKbps]; if everything is above it
-     * — Standard on a track whose AAC ladder starts at 256, say — the cheapest
-     * available, because a rung over budget still beats no audio at all.
-     */
-    private fun <T> underCeiling(candidates: List<Pair<Int, T>>, maxKbps: Int): T? {
+    internal fun <T> underCeiling(candidates: List<Pair<Int, T>>, maxKbps: Int): T? {
         if (candidates.isEmpty()) return null
-        val withinBudget = candidates.filter { it.first <= maxKbps }
-        return (withinBudget.maxByOrNull { it.first } ?: candidates.minByOrNull { it.first })
+        val positive = candidates.filter { it.first > 0 }
+        val pool = positive.ifEmpty { candidates }
+        val withinBudget = pool.filter { it.first <= maxKbps }
+        return (withinBudget.maxByOrNull { it.first } ?: pool.minByOrNull { it.first })
             ?.second
     }
 
@@ -1197,7 +1190,7 @@ object StreamResolver {
      * even a *failed* parse's exception — lives in static fields with no
      * synchronization, shared by the whole process. This app resolves more
      * than one track at once by design (a track playing while its successor
-     * pre-caches — see [AudioCache][com.music.bitchord.playback.AudioCache]),
+     * pre-caches — see [AudioCache][com.music.Gratia.playback.AudioCache]),
      * so two resolves can enter these calls together; the library was never
      * written for that, and serializing access is what keeps concurrent
      * resolves from corrupting that shared state.
@@ -1313,17 +1306,19 @@ object StreamResolver {
         }
         return try {
             prober.newCall(builder.build()).execute().use { response ->
+                val mime = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
+                val source = response.body?.source()
                 when {
                     response.code in REFUSAL_CODES -> Probe.REFUSED
                     response.code !in 200..299 && response.code != 416 -> Probe.UNREACHABLE
-                    // A refusal dressed as a success: an error page, or the
-                    // consent/captcha interstitial, rather than audio.
-                    response.header("Content-Type")?.startsWith("audio/") != true -> Probe.REFUSED
+                    // Reject non-audio pages (HTML bot checks, JSON/XML errors).
+                    mime == null || (!mime.startsWith("audio/") &&
+                        mime != "application/octet-stream" &&
+                        mime != "binary/octet-stream") -> Probe.REFUSED
                     // Headers can arrive long before a body that never does —
-                    // exactly the shaping this whole path exists to sidestep.
-                    // Insisting on the bytes is the point: a trickle that
-                    // yields its first byte and stalls is a failure too.
-                    response.body?.source()?.request(PROBE_READ_BYTES) != true -> Probe.UNREACHABLE
+                    // also reject streams whose opening bytes are markup/JSON.
+                    source?.request(PROBE_READ_BYTES) != true -> Probe.UNREACHABLE
+                    looksLikeErrorMarkup(source.peek()) -> Probe.REFUSED
                     else -> Probe.OK
                 }
             }
@@ -1331,6 +1326,18 @@ object StreamResolver {
             Log.w(TAG, "probe failed: ${e.message}")
             Probe.UNREACHABLE
         }
+    }
+
+    private fun looksLikeErrorMarkup(peeked: okio.BufferedSource): Boolean {
+        val sampleBytes = runCatching {
+            val count = minOf(128, peeked.buffer.size.toInt())
+            peeked.readByteArray(count.toLong())
+        }.getOrNull() ?: return false
+        val trimmed = String(sampleBytes, Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n').lowercase()
+        return trimmed.startsWith("<!doctype") ||
+            trimmed.startsWith("<html") ||
+            trimmed.startsWith("<?xml") ||
+            trimmed.startsWith("{\"error\"")
     }
 
     private val REFUSAL_CODES = setOf(403, 404, 410)
@@ -1482,7 +1489,7 @@ object StreamResolver {
      * the top of [CLIENTS] rather than from the client that just failed.
      *
      * Called from the playback path — see
-     * [ChunkedDataSource][com.music.bitchord.playback.ChunkedDataSource].
+     * [ChunkedDataSource][com.music.Gratia.playback.ChunkedDataSource].
      */
     fun onPlaybackRefused(url: String, responseCode: Int) {
         if (responseCode !in REFUSAL_CODES) return
@@ -1660,7 +1667,7 @@ object StreamResolver {
      * collapses — measured on-device at 1.8s alone, 16.2s with two in flight
      * (both finishing within 35ms of each other, which is the tell), and 30.3s
      * with three. Read-ahead is what puts three or four in flight: the track
-     * being waited on plus [AudioCache][com.music.bitchord.playback.AudioCache]'s
+     * being waited on plus [AudioCache][com.music.Gratia.playback.AudioCache]'s
      * queue warm-up, every one of them an extraction now that no player client
      * is being served.
      *
@@ -1749,38 +1756,37 @@ object StreamResolver {
     suspend fun contentLength(videoId: String): Long? =
         resolve(videoId).toHttpUrlOrNull()?.queryParameter("clen")?.toLongOrNull()
 
-    private class Resolved(val url: String, val at: Long)
+    private fun cacheKey(videoId: String, maxKbps: Int): String = "$videoId@$maxKbps"
 
-    /**
-     * Stream URLs already resolved, by videoId — and, since [resolve] only ever
-     * stores one that has served bytes, already known good rather than merely
-     * recent.
-     *
-     * Google issues them with several hours of validity, so the ceiling here is
-     * chosen for a different reason: a URL is tied to the playback session that
-     * minted it, and holding one indefinitely means a stale entry survives long
-     * enough to fail a play. Twenty minutes covers a track and the seeking
-     * around it while staying well inside the window where the URL is good.
-     */
+    private class Resolved(
+        val url: String,
+        val kbps: Int,
+        val mimeType: String,
+        val at: Long,
+    )
+
     private val recent = ConcurrentHashMap<String, Resolved>()
 
     private const val URL_TTL_MS = 20 * 60 * 1000L
 
-    /** Enough for the queue in hand; this is a latency cache, not a store. */
     private const val MAX_REMEMBERED = 32
 
-    /** See [resolveForDownload]: one walk to burn a stale visitor id, one to use its replacement. */
     private const val DOWNLOAD_ATTEMPTS = 2
 
-    /** Long enough for a freshly minted visitor id to be worth anything, short enough not to be felt. */
     private const val DOWNLOAD_RETRY_MS = 500L
 
-    private fun remember(videoId: String, url: String) {
+    private fun remember(videoId: String, maxKbps: Int, stream: Stream) {
         if (recent.size >= MAX_REMEMBERED) {
             val cutoff = SystemClock.elapsedRealtime() - URL_TTL_MS
             recent.entries.removeAll { it.value.at < cutoff }
             if (recent.size >= MAX_REMEMBERED) recent.clear()
         }
-        recent[videoId] = Resolved(url, SystemClock.elapsedRealtime())
+        recent[cacheKey(videoId, maxKbps)] = Resolved(
+            url = stream.url,
+            kbps = stream.kbps,
+            mimeType = stream.mimeType,
+            at = SystemClock.elapsedRealtime(),
+        )
     }
 }
+

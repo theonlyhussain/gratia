@@ -7,14 +7,17 @@
         android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
 
-    <!-- Foreground service for background playback -->
+    <!-- Foreground service for background playback & reliable downloads -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
 
     <!-- Internet (for future cloud providers) -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Reading connectivity state, so the app can say it is offline -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!-- Keep CPU awake during playback -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -55,6 +58,11 @@
                 android:resource="@drawable/ic_stat_gratia" />
         </service>
 
+        <service
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            android:foregroundServiceType="dataSync"
+            tools:node="merge" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.provider"
@@ -74,6 +82,14 @@
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/gratia_widget_info" />
+        </receiver>
+
+        <receiver
+            android:name=".download.DownloadCancelReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.gratia.music.download.ACTION_CANCEL_DOWNLOAD" />
+            </intent-filter>
         </receiver>
 
     </application>

@@ -4,12 +4,15 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.gratia.music.GratiaApp
 import com.gratia.music.data.repository.SongRepository
 import com.gratia.music.player.PlayerViewModel
+import com.gratia.music.player.PlaybackOrigin
 import com.gratia.music.ui.components.*
 import com.gratia.music.ui.theme.GratiaTheme
 
@@ -39,18 +42,31 @@ fun GenreDetailScreen(
             onBack = onBack
         )
 
-        LazyColumn(
-            contentPadding = PaddingValues(bottom = 120.dp, top = 8.dp)
-        ) {
-            itemsIndexed(songs, key = { _, s -> s.id }) { index, song ->
-                SongRow(
-                    song = song,
-                    index = index,
-                    isActive = currentSong?.id == song.id,
-                    isPlaying = currentSong?.id == song.id && isPlaying,
-                    onClick = { playerViewModel.playSong(song, songs) },
-                    modifier = Modifier.padding(horizontal = 8.dp)
+        if (songs.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                EmptyStateView(
+                    icon = Icons.Default.MusicNote,
+                    headline = "No Tracks in $genre",
+                    description = "No songs in your library currently match this genre.",
                 )
+            }
+        } else {
+            LazyColumn(
+                contentPadding = PaddingValues(bottom = com.gratia.music.ui.LocalBottomPadding.current + 36.dp, top = 8.dp)
+            ) {
+                itemsIndexed(songs, key = { _, s -> s.id }) { index, song ->
+                    SongRow(
+                        song = song,
+                        index = index,
+                        isActive = currentSong?.id == song.id,
+                        isPlaying = currentSong?.id == song.id && isPlaying,
+                        onClick = { playerViewModel.playSong(song, songs, PlaybackOrigin.LIBRARY) },
+                        // Same shared actions (download, add to playlist, …) the
+                        // other song lists expose.
+                        onMoreClick = {},
+                        modifier = Modifier.padding(horizontal = 8.dp)
+                    )
+                }
             }
         }
     }
