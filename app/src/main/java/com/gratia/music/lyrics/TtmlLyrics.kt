@@ -44,17 +44,12 @@ object TtmlLyrics {
 
     fun parse(ttml: String): List<LyricLine> = runCatching {
         val factory = DocumentBuilderFactory.newInstance().apply {
-            // The document declares four namespaces and we address attributes
-            // by their qualified names (ttm:agent), so leave prefixes intact.
             isNamespaceAware = false
-            // Lyrics arrive from a third-party host; refuse to resolve
-            // anything the document asks us to go and fetch.
-            try {
-                setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-            } catch (e: Exception) {
-                // Android's DocumentBuilderFactory doesn't support this Xerces feature
-                // and throws ParserConfigurationException.
-            }
+            runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+            runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+            runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+            runCatching { setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true) }
+            runCatching { isExpandEntityReferences = false }
         }
         val document = factory.newDocumentBuilder().parse(InputSource(StringReader(ttml)))
         val paragraphs = document.getElementsByTagName("p")
@@ -98,10 +93,15 @@ object TtmlLyrics {
         // first syllable on lines that open with a soft consonant, and that
         // lead-in is when the line should appear.
         val begin = time(paragraph.getAttribute("begin")) ?: words.first().startMs
+        if (begin < 0L) return null
+        val sanitizedWords = words.filter { it.startMs >= 0L && it.endMs >= it.startMs && it.text.isNotBlank() }
+        if (sanitizedWords.isEmpty()) return null
+        val lineEnd = time(paragraph.getAttribute("end"))?.takeIf { it >= minOf(begin, sanitizedWords.first().startMs) }
         return LyricLine(
-            startMs = minOf(begin, words.first().startMs),
-            text = words.joinToString(" ") { it.text },
-            words = words,
+            startMs = minOf(begin, sanitizedWords.first().startMs),
+            text = sanitizedWords.joinToString(" ") { it.text },
+            words = sanitizedWords,
+            endMs = lineEnd,
             background = backing,
         )
     }
@@ -128,7 +128,7 @@ object TtmlLyrics {
                     val sink = if (role == BACKGROUND_ROLE) backing else out
                     val begin = time(child.getAttribute("begin"))
                     val end = time(child.getAttribute("end"))
-                    if (begin != null && end != null && !hasTimedChild(child)) {
+                    if (begin != null && end != null && begin >= 0L && end >= begin && !hasTimedChild(child)) {
                         sink += Piece.Timed(child.textContent.orEmpty(), begin, end)
                     } else {
                         collect(child, sink, backing)
@@ -218,6 +218,7 @@ object TtmlLyrics {
             }
             else -> null
         } ?: return null
+        if (!seconds.isFinite() || seconds < 0.0) return null
         return (seconds * 1000).toLong()
     }
 

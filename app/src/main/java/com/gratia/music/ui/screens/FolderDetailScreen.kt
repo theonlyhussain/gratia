@@ -35,13 +35,20 @@ fun FolderDetailScreen(
     playerViewModel: PlayerViewModel,
     onBack: () -> Unit
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val settingsDataStore = remember { com.gratia.music.data.SettingsDataStore(context) }
+    val onlineDataEnabled by settingsDataStore.onlineDataEnabledFlow.collectAsState(initial = true)
+    val isOnline by com.gratia.music.data.network.NetworkMonitor.isOnline.collectAsState()
+    val isEffectiveOffline = com.gratia.music.data.local.LocalAudioAvailability.isEffectiveOffline(isOnline, onlineDataEnabled)
+
     val songRepo = remember { SongRepository(GratiaApp.instance.database.songDao()) }
     val allSongs by songRepo.getAllSongs().collectAsState(initial = emptyList())
-    // For local files, we extract the parent directory name to group by folder
-    val folderSongs = remember(allSongs, folderName) { 
-        allSongs.filter { 
-            (it.storagePath ?: "").substringBeforeLast("/").substringAfterLast("/") == folderName 
-        }.sortedBy { it.title } 
+    val folderSongs = remember(allSongs, folderName, isEffectiveOffline, context) {
+        allSongs.filter { song ->
+            val parentDir = (song.storagePath ?: "").substringBeforeLast("/", "")
+            val matches = parentDir == folderName || parentDir.substringAfterLast("/") == folderName
+            matches && (!isEffectiveOffline || com.gratia.music.data.local.LocalAudioAvailability.isAudioPlayableOffline(song, context))
+        }.sortedBy { it.title }
     }
     
     val currentSong by playerViewModel.currentSong.collectAsState()

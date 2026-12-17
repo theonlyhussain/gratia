@@ -5,17 +5,10 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.widget.Toast
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.MutableTransitionState
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.core.EaseOut
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -24,10 +17,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.ChevronRight
-import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.Feedback
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Lightbulb
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -37,21 +35,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
-import coil.request.ImageRequest
+import com.gratia.music.BuildConfig
+import com.gratia.music.data.SettingsDataStore
 import com.gratia.music.player.PlayerViewModel
-import com.gratia.music.ui.components.bounceClick
+import com.gratia.music.ui.LocalBottomPadding
 import com.gratia.music.ui.theme.GratiaTheme
 import com.gratia.music.ui.theme.Inter
 import com.gratia.music.ui.theme.SpaceGrotesk
-import com.gratia.music.GratiaApp
-import com.gratia.music.updater.UpdateState
 import kotlinx.coroutines.launch
 
 val GithubIcon: ImageVector
@@ -93,91 +87,23 @@ val GithubIcon: ImageVector
         }
     }.build()
 
-val InstagramIcon: ImageVector
-    get() = ImageVector.Builder(
-        name = "Instagram",
-        defaultWidth = 24.dp,
-        defaultHeight = 24.dp,
-        viewportWidth = 24f,
-        viewportHeight = 24f
-    ).apply {
-        path(fill = SolidColor(Color.White)) {
-            moveTo(12f, 2.163f)
-            curveTo(15.204f, 2.163f, 15.584f, 2.175f, 16.85f, 2.233f)
-            curveTo(18.044f, 2.288f, 18.667f, 2.47f, 19.083f, 2.632f)
-            curveTo(19.633f, 2.846f, 20.026f, 3.1f, 20.438f, 3.513f)
-            curveTo(20.851f, 3.925f, 21.105f, 4.318f, 21.319f, 4.868f)
-            curveTo(21.481f, 5.284f, 21.663f, 5.908f, 21.718f, 7.102f)
-            curveTo(21.776f, 8.368f, 21.788f, 8.748f, 21.788f, 11.952f)
-            curveTo(21.788f, 15.156f, 21.776f, 15.536f, 21.718f, 16.802f)
-            curveTo(21.663f, 17.996f, 21.481f, 18.619f, 21.319f, 19.035f)
-            curveTo(21.105f, 19.585f, 20.851f, 19.978f, 20.438f, 20.39f)
-            curveTo(20.026f, 20.803f, 19.633f, 21.057f, 19.083f, 21.271f)
-            curveTo(18.667f, 21.434f, 18.044f, 21.615f, 16.85f, 21.67f)
-            curveTo(15.584f, 21.728f, 15.204f, 21.74f, 12f, 21.74f)
-            curveTo(8.796f, 21.74f, 8.416f, 21.728f, 7.15f, 21.67f)
-            curveTo(5.956f, 21.615f, 5.333f, 21.434f, 4.917f, 21.271f)
-            curveTo(4.367f, 21.057f, 3.974f, 20.803f, 3.562f, 20.39f)
-            curveTo(3.15f, 19.978f, 2.895f, 19.585f, 2.681f, 19.035f)
-            curveTo(2.519f, 18.619f, 2.337f, 17.996f, 2.282f, 16.802f)
-            curveTo(2.224f, 15.536f, 2.212f, 15.156f, 2.212f, 11.952f)
-            curveTo(2.212f, 8.748f, 2.224f, 8.368f, 2.282f, 7.102f)
-            curveTo(2.337f, 5.908f, 2.519f, 5.284f, 2.681f, 4.868f)
-            curveTo(2.895f, 4.318f, 3.15f, 3.925f, 3.562f, 3.513f)
-            curveTo(3.974f, 3.1f, 4.367f, 2.846f, 4.917f, 2.632f)
-            curveTo(5.333f, 2.47f, 5.956f, 2.288f, 7.15f, 2.233f)
-            curveTo(8.416f, 2.175f, 8.796f, 2.163f, 12f, 2.163f)
-            moveTo(12f, 0f)
-            curveTo(8.741f, 0f, 8.333f, 0.014f, 7.053f, 0.072f)
-            curveTo(5.775f, 0.131f, 4.902f, 0.333f, 4.14f, 0.63f)
-            curveTo(3.354f, 0.935f, 2.688f, 1.353f, 2.022f, 2.019f)
-            curveTo(1.356f, 2.686f, 0.938f, 3.352f, 0.633f, 4.138f)
-            curveTo(0.336f, 4.899f, 0.134f, 5.772f, 0.075f, 7.05f)
-            curveTo(0.017f, 8.33f, 0.003f, 8.738f, 0.003f, 11.997f)
-            curveTo(0.003f, 15.256f, 0.017f, 15.665f, 0.075f, 16.944f)
-            curveTo(0.134f, 18.222f, 0.336f, 19.096f, 0.633f, 19.857f)
-            curveTo(0.938f, 20.643f, 1.356f, 21.309f, 2.022f, 21.975f)
-            curveTo(2.688f, 22.641f, 3.354f, 23.06f, 4.14f, 23.365f)
-            curveTo(4.901f, 23.662f, 5.774f, 23.863f, 7.053f, 23.923f)
-            curveTo(8.332f, 23.981f, 8.74f, 23.995f, 11.999f, 23.995f)
-            curveTo(15.258f, 23.995f, 15.666f, 23.981f, 16.946f, 23.923f)
-            curveTo(18.224f, 23.864f, 19.097f, 23.662f, 19.859f, 23.365f)
-            curveTo(20.645f, 23.06f, 21.31f, 22.642f, 21.977f, 21.975f)
-            curveTo(22.643f, 21.309f, 23.061f, 20.643f, 23.366f, 19.857f)
-            curveTo(23.663f, 19.096f, 23.865f, 18.222f, 23.924f, 16.944f)
-            curveTo(23.982f, 15.665f, 23.996f, 15.256f, 23.996f, 11.997f)
-            curveTo(23.996f, 8.738f, 23.982f, 8.33f, 23.924f, 7.05f)
-            curveTo(23.865f, 5.772f, 23.663f, 4.899f, 23.366f, 4.138f)
-            curveTo(23.061f, 3.352f, 22.643f, 2.686f, 21.977f, 2.019f)
-            curveTo(21.31f, 1.353f, 20.645f, 0.935f, 19.859f, 0.63f)
-            curveTo(19.097f, 0.333f, 18.224f, 0.131f, 16.946f, 0.072f)
-            curveTo(15.666f, 0.014f, 15.258f, 0f, 11.999f, 0f)
-            close()
-            moveTo(12f, 5.838f)
-            curveTo(8.597f, 5.838f, 5.838f, 8.597f, 5.838f, 12f)
-            curveTo(5.838f, 15.403f, 8.597f, 18.162f, 12f, 18.162f)
-            curveTo(15.403f, 18.162f, 18.162f, 15.403f, 18.162f, 12f)
-            curveTo(18.162f, 8.597f, 15.403f, 5.838f, 12f, 5.838f)
-            close()
-            moveTo(12f, 15.998f)
-            curveTo(9.792f, 15.998f, 8.002f, 14.208f, 8.002f, 12f)
-            curveTo(8.002f, 9.792f, 9.792f, 8.002f, 12f, 8.002f)
-            curveTo(14.208f, 8.002f, 15.998f, 9.792f, 15.998f, 12f)
-            curveTo(15.998f, 14.208f, 14.208f, 15.998f, 12f, 15.998f)
-            close()
-            moveTo(19.853f, 5.586f)
-            curveTo(19.853f, 6.381f, 19.208f, 7.026f, 18.413f, 7.026f)
-            curveTo(17.618f, 7.026f, 16.973f, 6.381f, 16.973f, 5.586f)
-            curveTo(16.973f, 4.791f, 17.618f, 4.146f, 18.413f, 4.146f)
-            curveTo(19.208f, 4.146f, 19.853f, 4.791f, 19.853f, 5.586f)
-            close()
-        }
-    }.build()
+@Composable
+fun AboutScreen(
+    @Suppress("UNUSED_PARAMETER") playerViewModel: PlayerViewModel,
+    onNavigateBack: () -> Unit,
+    onNavigateToLicenses: () -> Unit,
+    onNavigateToDiagnostics: () -> Unit = {}
+) {
+    AboutScreenContent(
+        onNavigateBack = onNavigateBack,
+        onNavigateToLicenses = onNavigateToLicenses,
+        onNavigateToDiagnostics = onNavigateToDiagnostics,
+    )
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun AboutScreen(
-    playerViewModel: PlayerViewModel,
+internal fun AboutScreenContent(
     onNavigateBack: () -> Unit,
     onNavigateToLicenses: () -> Unit,
     onNavigateToDiagnostics: () -> Unit = {}
@@ -186,12 +112,19 @@ fun AboutScreen(
     val scrollState = rememberScrollState()
     val packageInfo = remember(context) { context.packageManager.getPackageInfo(context.packageName, 0) }
     val appVersion = remember(packageInfo) { packageInfo.versionName ?: "Unknown" }
+    val buildNumber = remember(packageInfo) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            packageInfo.longVersionCode.toString()
+        } else {
+            @Suppress("DEPRECATION")
+            packageInfo.versionCode.toString()
+        }
+    }
 
-    val settings = remember { com.gratia.music.data.SettingsDataStore(context) }
+    val settings = remember(context) { SettingsDataStore(context) }
     val developerMode by settings.developerModeFlow.collectAsState(initial = false)
     val scope = rememberCoroutineScope()
-
-    val state = remember { MutableTransitionState(false).apply { targetState = true } }
+    val bottomInset = LocalBottomPadding.current
 
     Column(
         modifier = Modifier
@@ -199,9 +132,11 @@ fun AboutScreen(
             .background(GratiaTheme.colors.background)
             .statusBarsPadding()
     ) {
-        // Header
+        // Top bar matching Settings structure
         Row(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 24.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -209,274 +144,56 @@ fun AboutScreen(
                 onClick = onNavigateBack,
                 modifier = Modifier
                     .size(36.dp)
-                    .border(1.dp, GratiaTheme.colors.glassBorder, CircleShape)
+                    .border(0.5.dp, GratiaTheme.colors.glassBorder, CircleShape)
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                     contentDescription = "Back",
-                    modifier = Modifier.size(16.dp),
-                    tint = GratiaTheme.colors.textSecondary
+                    modifier = Modifier.size(18.dp),
+                    tint = GratiaTheme.colors.textPrimary
                 )
             }
             Text(
-                text = "About",
+                text = "About Gratia",
                 fontFamily = SpaceGrotesk,
-                fontWeight = FontWeight.SemiBold,
+                fontWeight = FontWeight.Bold,
                 fontSize = 20.sp,
                 color = GratiaTheme.colors.textPrimary
             )
         }
 
-        val bottomInset = com.gratia.music.ui.LocalBottomPadding.current
-
         Column(
             modifier = Modifier
                 .weight(1f)
-                .padding(horizontal = 16.dp)
-                .verticalScroll(scrollState),
-            verticalArrangement = Arrangement.spacedBy(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+                .verticalScroll(scrollState)
+                .padding(bottom = bottomInset + 32.dp)
         ) {
-            // Developer Profile Section
-            AnimatedVisibility(
-                visibleState = state,
-                enter = fadeIn(animationSpec = tween(400, delayMillis = 0, easing = EaseOut)) + 
-                        slideInVertically(animationSpec = tween(400, delayMillis = 0, easing = EaseOut)) { 50 }
+            // App identity header
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.fillMaxWidth().padding(top = 16.dp)
-                ) {
-                    AsyncImage(
-                        model = ImageRequest.Builder(context)
-                            .data("https://github.com/theonlyhussain.png")
-                            .crossfade(true)
-                            .build(),
-                        contentDescription = "Hussain Shaikh",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .size(100.dp)
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.1f))
-                    )
+                Text(
+                    text = "Gratia",
+                    fontFamily = SpaceGrotesk,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 26.sp,
+                    color = GratiaTheme.colors.textPrimary
+                )
 
-                    Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(4.dp))
 
-                    Text(
-                        text = "Hussain Shaikh",
-                        fontFamily = SpaceGrotesk,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 28.sp,
-                        color = GratiaTheme.colors.textPrimary
-                    )
-
-                    Spacer(Modifier.height(8.dp))
-
-                    Text(
-                        text = "I make what I feel",
-                        fontFamily = Inter,
-                        fontSize = 15.sp,
-                        color = GratiaTheme.colors.textSecondary,
-                        textAlign = TextAlign.Center
-                    )
-
-                    Spacer(Modifier.height(24.dp))
-
-                    // Social Links
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(24.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        DeveloperActionIcon(
-                            icon = Icons.Default.Language,
-                            contentDescription = "Portfolio",
-                            onClick = { openUrlSafely(context, "https://theonlyhussain.vercel.app") }
-                        )
-                        
-                        DeveloperActionIcon(
-                            icon = InstagramIcon,
-                            contentDescription = "Instagram",
-                            onClick = { openUrlSafely(context, "https://instagram.com/theonly.hussain") }
-                        )
-                        
-                        DeveloperActionIcon(
-                            icon = GithubIcon,
-                            contentDescription = "GitHub",
-                            onClick = { openUrlSafely(context, "https://github.com/theonlyhussain") }
-                        )
-
-                        DeveloperActionIcon(
-                            icon = Icons.Default.Email,
-                            contentDescription = "Email",
-                            onClick = {
-                                try {
-                                    val intent = Intent(Intent.ACTION_SENDTO).apply {
-                                        data = Uri.parse("mailto:hussainshaikh2509@gmail.com")
-                                    }
-                                    context.startActivity(intent)
-                                } catch (e: Exception) {
-                                    Toast.makeText(context, "No email app found.", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        )
-                    }
-                }
-            }
-            
-            // Special Thanks
-            AnimatedVisibility(
-                visibleState = state,
-                enter = fadeIn(animationSpec = tween(400, delayMillis = 60, easing = EaseOut)) + 
-                        slideInVertically(animationSpec = tween(400, delayMillis = 60, easing = EaseOut)) { 50 }
-            ) {
-                AboutCard(title = "Special Thanks") {
-                    SpecialThanksItem(
-                        name = "Deezer API",
-                        description = "High-quality cover art, artist imagery, and genre data.",
-                        url = "https://developers.deezer.com/api"
-                    )
-                    HorizontalDivider(color = GratiaTheme.colors.glassBorder, modifier = Modifier.padding(vertical = 4.dp))
-                    SpecialThanksItem(
-                        name = "LRCLIB",
-                        description = "Open source synced lyrics provider.",
-                        url = "https://lrclib.net/"
-                    )
-                    HorizontalDivider(color = GratiaTheme.colors.glassBorder, modifier = Modifier.padding(vertical = 4.dp))
-                    SpecialThanksItem(
-                        name = "Lyrically",
-                        description = "Word-level synced lyrics API."
-                    )
-                    HorizontalDivider(color = GratiaTheme.colors.glassBorder, modifier = Modifier.padding(vertical = 4.dp))
-                    SpecialThanksItem(
-                        name = "Wikipedia",
-                        description = "Artist information and metadata.",
-                        url = "https://www.wikipedia.org/"
-                    )
-                }
-            }
-            
-            // Open Source
-            AnimatedVisibility(
-                visibleState = state,
-                enter = fadeIn(animationSpec = tween(400, delayMillis = 120, easing = EaseOut)) + 
-                        slideInVertically(animationSpec = tween(400, delayMillis = 120, easing = EaseOut)) { 50 }
-            ) {
-                AboutCard(title = "Open Source") {
-                    AboutActionRow(
-                        title = "GitHub Repository",
-                        subtitle = "Source code and releases",
-                        onClick = { openUrlSafely(context, "https://github.com/theonlyhussain/gratia") }
-                    )
-                    HorizontalDivider(color = GratiaTheme.colors.glassBorder, modifier = Modifier.padding(vertical = 4.dp))
-                    AboutActionRow(
-                        title = "Report a Bug",
-                        subtitle = "Found a bug? Let us know.",
-                        onClick = { openUrlSafely(context, "https://github.com/theonlyhussain/gratia/issues/new?template=bug_report.md") }
-                    )
-                    HorizontalDivider(color = GratiaTheme.colors.glassBorder, modifier = Modifier.padding(vertical = 4.dp))
-                    AboutActionRow(
-                        title = "Request a Feature",
-                        subtitle = "Suggest new ideas for Gratia.",
-                        onClick = { openUrlSafely(context, "https://github.com/theonlyhussain/gratia/issues/new?template=feature_request.md") }
-                    )
-                    HorizontalDivider(color = GratiaTheme.colors.glassBorder, modifier = Modifier.padding(vertical = 4.dp))
-                    AboutActionRow(
-                        title = "View Issues",
-                        subtitle = "Browse ongoing work and discussions.",
-                        onClick = { openUrlSafely(context, "https://github.com/theonlyhussain/gratia/issues") }
-                    )
-                }
-            }
-            
-            // Developer tools — hidden until developer mode is switched on by
-            // long-pressing the version line below. Playback diagnostics are
-            // facts about the audio, and facts about the audio are useful to a
-            // developer and noise to everyone else.
-            if (developerMode) {
-                AnimatedVisibility(
-                    visibleState = state,
-                    enter = fadeIn(animationSpec = tween(400, delayMillis = 200, easing = EaseOut)) +
-                            slideInVertically(animationSpec = tween(400, delayMillis = 200, easing = EaseOut)) { 50 }
-                ) {
-                    AboutCard(title = "Developer") {
-                        AboutActionRow(
-                            title = "Playback diagnostics",
-                            subtitle = "Recording identity, source, real codec and bitrate, download and lyric state",
-                            onClick = onNavigateToDiagnostics
-                        )
-                        HorizontalDivider(color = GratiaTheme.colors.glassBorder, modifier = Modifier.padding(vertical = 4.dp))
-                        AboutActionRow(
-                            title = "Turn off developer mode",
-                            subtitle = "Hide the diagnostics entry",
-                            onClick = { scope.launch { settings.setDeveloperMode(false) } }
-                        )
-                    }
-                }
-            }
-
-            // Licenses
-            AnimatedVisibility(
-                visibleState = state,
-                enter = fadeIn(animationSpec = tween(400, delayMillis = 180, easing = EaseOut)) + 
-                        slideInVertically(animationSpec = tween(400, delayMillis = 180, easing = EaseOut)) { 50 }
-            ) {
-                AboutCard(title = "Licenses") {
-                    AboutActionRow(
-                        title = "Open Source Licenses",
-                        subtitle = "Third-party libraries used in Gratia",
-                        onClick = onNavigateToLicenses
-                    )
-                    HorizontalDivider(color = GratiaTheme.colors.glassBorder, modifier = Modifier.padding(vertical = 4.dp))
-                    AboutActionRow(
-                        title = "Privacy Policy",
-                        subtitle = "Local-first data policy",
-                        onClick = { openUrlSafely(context, "https://github.com/theonlyhussain/gratia/blob/main/PRIVACY.md") }
-                    )
-                }
-            }
-            
-            Spacer(Modifier.height(8.dp))
-            
-            // App Information
-            AnimatedVisibility(
-                visibleState = state,
-                enter = fadeIn(animationSpec = tween(400, delayMillis = 240, easing = EaseOut)) + 
-                        slideInVertically(animationSpec = tween(400, delayMillis = 240, easing = EaseOut)) { 50 }
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(bottom = 32.dp)
-                ) {
-                    Text(
-                        text = "Gratia",
-                        fontFamily = SpaceGrotesk,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 20.sp,
-                        color = GratiaTheme.colors.textPrimary
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    
-                    val buildNumber = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        packageInfo.longVersionCode.toString()
-                    } else {
-                        @Suppress("DEPRECATION")
-                        packageInfo.versionCode.toString()
-                    }
-                    
-                    val installTime = packageInfo.firstInstallTime
-                    val dateStr = java.text.SimpleDateFormat("MMM dd, yyyy", java.util.Locale.getDefault()).format(java.util.Date(installTime))
-                    
-                    Text(
-                        text = "Version $appVersion ($buildNumber)",
-                        fontFamily = Inter,
-                        fontSize = 13.sp,
-                        color = GratiaTheme.colors.textSecondary,
-                        // Long-press the version to toggle developer mode — the
-                        // conventional hidden switch, and harmless if found by
-                        // accident.
-                        modifier = Modifier.combinedClickable(
-                            onClick = {},
-                            onLongClick = {
+                Text(
+                    text = "Version $appVersion (Build $buildNumber)",
+                    fontFamily = Inter,
+                    fontSize = 13.sp,
+                    color = GratiaTheme.colors.textSecondary,
+                    modifier = Modifier.combinedClickable(
+                        onClick = {},
+                        onLongClick = {
+                            if (BuildConfig.DEBUG) {
                                 scope.launch {
                                     val next = !developerMode
                                     settings.setDeveloperMode(next)
@@ -487,144 +204,178 @@ fun AboutScreen(
                                     ).show()
                                 }
                             }
-                        )
+                        }
                     )
-                    Text(
-                        text = context.packageName,
-                        fontFamily = Inter,
-                        fontSize = 11.sp,
-                        color = GratiaTheme.colors.textSecondary.copy(alpha = 0.5f)
+                )
+
+                Spacer(Modifier.height(4.dp))
+
+                Text(
+                    text = "Developed by Hussain Shaikh · GPL-3.0",
+                    fontFamily = Inter,
+                    fontSize = 12.sp,
+                    color = GratiaTheme.colors.textSecondary.copy(alpha = 0.78f)
+                )
+            }
+
+            // PROJECT & SOURCE CODE
+            AboutSectionLabel("SOURCE & FEEDBACK")
+            AboutGroupContainer {
+                AboutListRow(
+                    icon = Icons.Default.Code,
+                    title = "GitHub Repository",
+                    subtitle = "Source code and releases",
+                    onClick = { openUrlSafely(context, "https://github.com/theonlyhussain/gratia") }
+                )
+                AboutGroupDivider()
+                AboutListRow(
+                    icon = Icons.Default.BugReport,
+                    title = "Report a Bug",
+                    subtitle = "Open an issue on GitHub",
+                    onClick = { openUrlSafely(context, "https://github.com/theonlyhussain/gratia/issues/new?template=bug_report.md") }
+                )
+                AboutGroupDivider()
+                AboutListRow(
+                    icon = Icons.Default.Lightbulb,
+                    title = "Request a Feature",
+                    subtitle = "Suggest improvements on GitHub",
+                    onClick = { openUrlSafely(context, "https://github.com/theonlyhussain/gratia/issues/new?template=feature_request.md") }
+                )
+                AboutGroupDivider()
+                AboutListRow(
+                    icon = Icons.Default.Feedback,
+                    title = "View Issues",
+                    subtitle = "Track open bugs and milestones",
+                    onClick = { openUrlSafely(context, "https://github.com/theonlyhussain/gratia/issues") }
+                )
+            }
+
+            Spacer(Modifier.height(24.dp))
+
+            // DEVELOPER LINKS
+            AboutSectionLabel("DEVELOPER")
+            AboutGroupContainer {
+                AboutListRow(
+                    icon = GithubIcon,
+                    title = "GitHub Profile",
+                    subtitle = "github.com/theonlyhussain",
+                    onClick = { openUrlSafely(context, "https://github.com/theonlyhussain") }
+                )
+                AboutGroupDivider()
+                AboutListRow(
+                    icon = Icons.Default.Language,
+                    title = "Portfolio",
+                    subtitle = "theonlyhussain.vercel.app",
+                    onClick = { openUrlSafely(context, "https://theonlyhussain.vercel.app") }
+                )
+                AboutGroupDivider()
+                AboutListRow(
+                    icon = Icons.Default.Email,
+                    title = "Contact Email",
+                    subtitle = "hussainshaikh2509@gmail.com",
+                    onClick = {
+                        try {
+                            val intent = Intent(Intent.ACTION_SENDTO).apply {
+                                data = Uri.parse("mailto:hussainshaikh2509@gmail.com")
+                            }
+                            context.startActivity(intent)
+                        } catch (_: Exception) {
+                            Toast.makeText(context, "No email app found.", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                )
+            }
+
+            Spacer(Modifier.height(24.dp))
+
+            // LEGAL & LICENSES
+            AboutSectionLabel("LICENSES")
+            AboutGroupContainer {
+                AboutListRow(
+                    icon = Icons.Default.Description,
+                    title = "Open-Source Licenses",
+                    subtitle = "GNU GPL v3.0 and third-party components",
+                    onClick = onNavigateToLicenses
+                )
+            }
+
+            if (BuildConfig.DEBUG && developerMode) {
+                Spacer(Modifier.height(24.dp))
+                AboutSectionLabel("INTERNAL DIAGNOSTICS")
+                AboutGroupContainer {
+                    AboutListRow(
+                        icon = Icons.Default.BugReport,
+                        title = "Playback Diagnostics",
+                        subtitle = "Active stream quality, codecs, cache and lyrics metadata",
+                        onClick = onNavigateToDiagnostics
                     )
-                    Text(
-                        text = "Installed on $dateStr",
-                        fontFamily = Inter,
-                        fontSize = 11.sp,
-                        color = GratiaTheme.colors.textSecondary.copy(alpha = 0.5f)
-                    )
-                    
-                    Spacer(Modifier.height(24.dp))
-                    Spacer(Modifier.height(24.dp))
                 }
             }
-            Spacer(Modifier.height(bottomInset + 32.dp))
         }
     }
 }
 
 @Composable
-private fun DeveloperActionIcon(
+private fun AboutSectionLabel(title: String) {
+    Text(
+        text = title,
+        fontFamily = Inter,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 11.sp,
+        letterSpacing = 1.sp,
+        color = GratiaTheme.colors.textSecondary,
+        modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
+    )
+}
+
+@Composable
+private fun AboutGroupContainer(content: @Composable ColumnScope.() -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(GratiaTheme.colors.surface)
+            .border(0.5.dp, GratiaTheme.colors.glassBorder.copy(alpha = 0.6f), RoundedCornerShape(14.dp)),
+        content = content
+    )
+}
+
+@Composable
+private fun AboutListRow(
     icon: ImageVector,
-    contentDescription: String,
+    title: String,
+    subtitle: String,
     onClick: () -> Unit
 ) {
-    Box(
-        modifier = Modifier
-            .size(48.dp)
-            .clip(CircleShape)
-            .background(GratiaTheme.colors.surfaceHover)
-            .bounceClick { onClick() },
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = contentDescription,
-            tint = GratiaTheme.colors.textPrimary,
-            modifier = Modifier.size(22.dp)
-        )
-    }
-}
-
-@Composable
-private fun AboutCard(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = GratiaTheme.colors.surface,
-        shadowElevation = 4.dp
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Text(
-                text = title,
-                fontFamily = Inter,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 14.sp,
-                color = GratiaTheme.colors.textPrimary
-            )
-            Spacer(Modifier.height(8.dp))
-            content()
-        }
-    }
-}
-
-@Composable
-private fun SpecialThanksItem(name: String, description: String, url: String? = null) {
-    val context = LocalContext.current
-    var modifier = Modifier
-        .fillMaxWidth()
-        .clip(RoundedCornerShape(8.dp))
-        
-    if (url != null) {
-        modifier = modifier.bounceClick { openUrlSafely(context, url) }
-    }
-        
-    Row(
-        modifier = modifier.padding(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
-            Text(
-                text = name,
-                fontFamily = Inter,
-                fontSize = 15.sp,
-                color = GratiaTheme.colors.textPrimary,
-                fontWeight = FontWeight.Medium
-            )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = description,
-                fontFamily = Inter,
-                fontSize = 13.sp,
-                color = GratiaTheme.colors.textSecondary,
-                lineHeight = 18.sp
-            )
-        }
-        if (url != null) {
-            Icon(
-                imageVector = Icons.Default.ChevronRight,
-                contentDescription = null,
-                tint = GratiaTheme.colors.textSecondary,
-                modifier = Modifier.size(20.dp)
-            )
-        }
-    }
-}
-
-@Composable
-private fun AboutActionRow(title: String, subtitle: String, onClick: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .bounceClick(onClick = onClick)
-            .padding(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = GratiaTheme.colors.textSecondary,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(Modifier.width(14.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
                 fontFamily = Inter,
+                fontWeight = FontWeight.Medium,
                 fontSize = 15.sp,
-                color = GratiaTheme.colors.textPrimary,
-                fontWeight = FontWeight.Medium
+                color = GratiaTheme.colors.textPrimary
             )
-            if (subtitle.isNotEmpty()) {
+            if (subtitle.isNotBlank()) {
                 Spacer(Modifier.height(2.dp))
                 Text(
                     text = subtitle,
                     fontFamily = Inter,
-                    fontSize = 13.sp,
+                    fontSize = 12.sp,
                     color = GratiaTheme.colors.textSecondary
                 )
             }
@@ -632,16 +383,25 @@ private fun AboutActionRow(title: String, subtitle: String, onClick: () -> Unit)
         Icon(
             imageVector = Icons.Default.ChevronRight,
             contentDescription = null,
-            tint = GratiaTheme.colors.textSecondary,
-            modifier = Modifier.size(20.dp)
+            tint = GratiaTheme.colors.textSecondary.copy(alpha = 0.5f),
+            modifier = Modifier.size(18.dp)
         )
     }
+}
+
+@Composable
+private fun AboutGroupDivider() {
+    HorizontalDivider(
+        modifier = Modifier.padding(start = 50.dp),
+        thickness = 0.5.dp,
+        color = GratiaTheme.colors.glassBorder.copy(alpha = 0.6f)
+    )
 }
 
 private fun openUrlSafely(context: Context, url: String) {
     try {
         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-    } catch (e: Exception) {
+    } catch (_: Exception) {
         Toast.makeText(context, "Cannot open link. No browser found.", Toast.LENGTH_SHORT).show()
     }
 }

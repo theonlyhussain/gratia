@@ -3,16 +3,19 @@ package com.gratia.music.lyrics
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
 
 /**
- * LyricsifyProvider uses the iTunes Search API to resolve an Apple Music track ID,
- * then fetches the raw TTML lyrics from the Paxsenix Apple Music Lyrics API.
+ * Apple Music TTML lyrics via iTunes catalog lookup + Paxsenix Apple Music endpoint.
+ *
+ * Strictly validates every iTunes search candidate against expected title, version tags,
+ * artist overlap, and duration before requesting TTML, and validates the parsed TTML
+ * document before returning a result.
  */
-class LyricsifyProvider : LyricsProvider {
+class LyricsifyProvider(
+    private val httpGet: suspend (String) -> String? = { url -> lyricsGet(url) },
+) : LyricsProvider {
     override val name = "Lyricsify"
     private val TAG = "LyricsifyProvider"
 
@@ -21,72 +24,95 @@ class LyricsifyProvider : LyricsProvider {
         artist: String,
         album: String?,
         durationMs: Long?,
-        videoId: String?
+        videoId: String?,
     ): LyricsResult? = withContext(Dispatchers.IO) {
         try {
-            // 1. Resolve Apple Music track ID via iTunes Search API
-            val query = "$title $artist".trim()
-            val queryEncoded = URLEncoder.encode(query, "UTF-8")
-            val searchUrl = URL("https://itunes.apple.com/search?term=$queryEncoded&limit=5&entity=song")
-            
-            Log.d(TAG, "Search Requesting: $searchUrl")
-            val searchConnection = searchUrl.openConnection() as HttpURLConnection
-            searchConnection.requestMethod = "GET"
-            searchConnection.setRequestProperty("User-Agent", "Gratia Music Player (https://github.com/theonlyhussain/gratia)")
-            searchConnection.connectTimeout = 8000
-            searchConnection.readTimeout = 8000
+            val cleanTitle = LyricsMatching.forLyricsSearch(title)
+            val cleanArtist = LyricsMatching.artistForLyricsSearch(artist)
+            val query = listOf(cleanTitle, cleanArtist).filter { it.isNotBlank() }.joinToString(" ").trim()
+            if (query.isEmpty()) return@withContext null
 
-            var trackId: Long? = null
+            val searchUrl = "https://itunes.apple.com/search".toHttpUrl().newBuilder()
+                .addQueryParameter("term", query)
+                .addQueryParameter("limit", "10")
+                .addQueryParameter("entity", "song")
+                .build()
+                .toString()
 
-            if (searchConnection.responseCode == 200) {
-                val searchResponse = searchConnection.inputStream.bufferedReader().use { it.readText() }
-                val json = JSONObject(searchResponse)
-                val results = json.optJSONArray("results")
-                
-                if (results != null && results.length() > 0) {
-                    val firstMatch = results.getJSONObject(0)
-                    trackId = firstMatch.optLong("trackId", -1L).takeIf { it != -1L }
+            val searchResponse = httpGet(searchUrl) ?: return@withContext null
+            val results = JSONObject(searchResponse).optJSONArray("results") ?: return@withContext null
+
+            var bestTrackId: Long? = null
+            var bestVerdict: LyricsMatching.MatchVerdict? = null
+
+            for (i in 0 until results.length()) {
+                val item = results.optJSONObject(i) ?: continue
+                val trackId = item.optLong("trackId", -1L).takeIf { it > 0L } ?: continue
+                val candTitle = item.optString("trackName", "").takeIf { it.isNotBlank() } ?: continue
+                val candArtist = item.optString("artistName", "").takeIf { it.isNotBlank() } ?: continue
+                val candAlbum = item.optString("collectionName", "").takeIf { it.isNotBlank() }
+                val candDurationMs = item.optLong("trackTimeMillis", 0L).takeIf { it > 0L }
+
+                val verdict = LyricsMatching.evaluateMatch(
+                    expectedTitle = title,
+                    expectedArtist = artist,
+                    expectedAlbum = album,
+                    expectedDurationMs = durationMs,
+                    candidateTitle = candTitle,
+                    candidateArtist = candArtist,
+                    candidateAlbum = candAlbum,
+                    candidateDurationMs = candDurationMs,
+                    maxDurationToleranceMs = 10_000L,
+                    allowUnstatedDuration = true,
+                ) ?: continue
+
+                if (bestVerdict == null ||
+                    verdict.durationDifferenceMs < bestVerdict.durationDifferenceMs ||
+                    (verdict.durationDifferenceMs == bestVerdict.durationDifferenceMs && verdict.confidence > bestVerdict.confidence)
+                ) {
+                    bestVerdict = verdict
+                    bestTrackId = trackId
                 }
-            } else {
-                Log.w(TAG, "iTunes Search API failed: ${searchConnection.responseCode}")
             }
 
-            if (trackId == null) {
-                Log.d(TAG, "No Apple Music track ID found for: $title - $artist")
-                return@withContext null
-            }
+            val resolvedId = bestTrackId ?: return@withContext null
+            val verdict = bestVerdict ?: return@withContext null
 
-            // 2. Fetch TTML lyrics from Paxsenix API
-            val lyricsUrl = URL("https://lyrics.paxsenix.org/apple-music/lyrics?id=$trackId&ttml=true")
-            Log.d(TAG, "Lyrics Requesting: $lyricsUrl")
-            
-            val connection = lyricsUrl.openConnection() as HttpURLConnection
-            connection.requestMethod = "GET"
-            connection.setRequestProperty("User-Agent", "Gratia Music Player (https://github.com/theonlyhussain/gratia)")
-            connection.connectTimeout = 10000
-            connection.readTimeout = 10000
+            val lyricsUrl = "https://lyrics.paxsenix.org/apple-music/lyrics".toHttpUrl().newBuilder()
+                .addQueryParameter("id", resolvedId.toString())
+                .addQueryParameter("ttml", "true")
+                .build()
+                .toString()
 
-            if (connection.responseCode == 200) {
-                val response = connection.inputStream.bufferedReader().use { it.readText() }
-                
-                // If it successfully returns TTML content (which should start with <tt or <?xml)
-                if (response.isNotBlank() && (response.contains("<tt") || response.contains("ttm:"))) {
-                    return@withContext LyricsResult(
-                        text = response,
-                        syncLevel = SyncLevel.SYLLABLE, // TTML usually provides syllable/word sync
-                        providerName = name,
-                        matchConfidence = 85,
-                        durationDifferenceMs = 0L 
-                    )
-                }
-            } else {
-                Log.w(TAG, "Paxsenix API failed: ${connection.responseCode}")
-            }
+            val response = httpGet(lyricsUrl)?.takeIf { it.isNotBlank() } ?: return@withContext null
+            val rawCandidate = extractTtmlPayload(response) ?: return@withContext null
 
+            val candidate = LyricsResult(
+                text = rawCandidate,
+                syncLevel = SyncLevel.SYLLABLE,
+                providerName = name,
+                matchConfidence = verdict.confidence,
+                durationDifferenceMs = verdict.durationDifferenceMs,
+            )
+            LyricsValidator.validateAndNormalizeResult(candidate, durationMs)
         } catch (e: Exception) {
             Log.e(TAG, "Error fetching from LyricsifyProvider", e)
+            null
         }
-        
-        return@withContext null
+    }
+
+    private fun extractTtmlPayload(response: String): String? {
+        val trimmed = response.trim()
+        if (trimmed.contains("<tt") || trimmed.contains("ttm:")) {
+            if (!trimmed.startsWith("{")) return trimmed
+        }
+        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+            val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
+            val content = obj.optString("content", "").trim()
+            if (content.contains("<tt") || content.contains("<body>")) return content
+            val ttml = obj.optString("ttml", "").trim()
+            if (ttml.contains("<tt") || ttml.contains("<body>")) return ttml
+        }
+        return null
     }
 }

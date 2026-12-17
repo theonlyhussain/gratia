@@ -1,6 +1,5 @@
 package com.gratia.music.ui.components
 
-import androidx.compose.animation.core.*
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -14,21 +13,25 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gratia.music.data.model.SongEntity
 import com.gratia.music.data.model.hasRemoteIdentity
+import com.gratia.music.download.DownloadState
+import com.gratia.music.download.downloadKey
 import com.gratia.music.ui.LocalNavController
 import com.gratia.music.ui.LocalPlayerViewModel
 import com.gratia.music.ui.components.SongMenuSheet
 import com.gratia.music.ui.components.SongInfoDialog
 import com.gratia.music.ui.theme.GratiaTheme
 import com.gratia.music.ui.player.formatTime
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
@@ -45,12 +48,17 @@ fun SongRow(
     onLongClick: (() -> Unit)? = null,
     onMoreClick: (() -> Unit)? = null,
     badge: String? = null,
+    /**
+     * Whether this row draws the track's own artwork. Collection lists decide
+     * this from the track's origin (see [CollectionTrackRow]); a remote track
+     * row is text-only and must not reserve the thumbnail's space.
+     */
+    showArtwork: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val playerViewModel = LocalPlayerViewModel.current
-    val favoriteSongIds by playerViewModel.favoriteSongIds.collectAsState()
-    val isFavorite = favoriteSongIds.contains(song.id)
-    
+    var showDownloadStatus by remember { mutableStateOf(false) }
+
     val firstMood = song.mood?.split(",")?.firstOrNull()?.trim()
     var showMenu by remember { mutableStateOf(false) }
     var showInfo by remember { mutableStateOf(false) }
@@ -63,33 +71,21 @@ fun SongRow(
     val context = androidx.compose.ui.platform.LocalContext.current
     val snackbarHostState = com.gratia.music.ui.LocalSnackbarHostState.current
     val scope = rememberCoroutineScope()
-    
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
+
     val haptics = GratiaTheme.haptics
     val view = androidx.compose.ui.platform.LocalView.current
-
-    val scale by androidx.compose.animation.core.animateFloatAsState(
-        targetValue = if (isPressed) 0.97f else 1.0f,
-        animationSpec = androidx.compose.animation.core.spring(dampingRatio = 1.0f, stiffness = 400f),
-        label = "rowScale"
-    )
 
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
             .clip(RoundedCornerShape(8.dp))
             .then(
                 if (isActive) Modifier.background(GratiaTheme.colors.glassBorder)
                 else Modifier
             )
             .combinedClickable(
-                interactionSource = interactionSource,
-                indication = null,
+                interactionSource = null,
+                indication = BounceIndication,
                 onClick = {
                     haptics.light(view)
                     onClick()
@@ -102,34 +98,35 @@ fun SongRow(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Track number or playing bars
-        Box(modifier = Modifier.width(24.dp), contentAlignment = Alignment.Center) {
-            if (isPlaying) {
-                PlayingIndicator(isPaused = false)
-            } else {
-                Text(
-                    "${index + 1}",
-                    style = GratiaTheme.typography.caption,
-                    color = if (isActive) GratiaTheme.colors.accent else GratiaTheme.colors.textSecondary
+        // Track number or active playing indicator (loading state scoped inside slot).
+        SongRowTrackIndicatorSlot(
+            songId = song.id,
+            index = index,
+            isActive = isActive,
+            isPlaying = isPlaying,
+            playerViewModel = playerViewModel,
+        )
+
+        Spacer(Modifier.width(if (showArtwork) 12.dp else 16.dp))
+
+        // Cover art image. Remote collection rows pass showArtwork = false: no
+        // image is requested and no empty container is left behind.
+        if (showArtwork) {
+            Box {
+                CoverArtImage(
+                    coverArtPath = song.coverArtPath,
+                    fallbackUrl = song.artworkUrl,
+                    coverSource = song.coverSource,
+                    title = song.title,
+                    artist = song.artist,
+                    size = 48.dp,
+                    cornerRadius = 4.dp,
+                    fontSize = 12.sp
                 )
             }
+
+            Spacer(Modifier.width(12.dp))
         }
-
-        Spacer(Modifier.width(12.dp))
-
-        // Cover art image
-        Box {
-            CoverArtImage(
-                coverArtPath = song.coverArtPath,
-                title = song.title,
-                artist = song.artist,
-                size = 48.dp,
-                cornerRadius = 4.dp,
-                fontSize = 12.sp
-            )
-        }
-
-        Spacer(Modifier.width(12.dp))
 
         // Title + Artist
         Column(modifier = Modifier.weight(1f)) {
@@ -148,23 +145,23 @@ fun SongRow(
                     color = GratiaTheme.colors.textSecondary,
                     maxLines = 1,
                     modifier = Modifier.clickable {
-                        // A remote track has a catalogue artist id to route on;
-                        // a local file's artist is metadata, so it opens the
-                        // local artist page and never the remote one.
-                        val remoteArtistId = song.providerArtistId
-                            ?.takeIf { song.hasRemoteIdentity() && it.isNotBlank() }
-                        if (remoteArtistId != null) {
-                            navController.navigate(
-                                "remote_artist/${android.net.Uri.encode(remoteArtistId)}"
-                            )
-                        } else {
-                            val parsed = com.gratia.music.utils.ArtistParser.parseArtists(song.artist)
-                            if (parsed.size > 1) {
-                                multipleArtistsList = parsed
-                                showMultipleArtistSelector = true
-                            } else {
-                                navController.navigate("artist?name=${android.net.Uri.encode(parsed.firstOrNull() ?: song.artist)}")
+                        when (val outcome = com.gratia.music.ui.player.ArtistClickResolver.resolveInitialClick(song)) {
+                            is com.gratia.music.ui.player.ArtistClickResolver.Outcome.OpenRemoteArtist -> {
+                                navController.navigate(
+                                    "remote_artist/${android.net.Uri.encode(outcome.channelId)}"
+                                )
                             }
+                            is com.gratia.music.ui.player.ArtistClickResolver.Outcome.OpenLocalArtist -> {
+                                navController.navigate("artist?name=${android.net.Uri.encode(outcome.artistName)}")
+                            }
+                            is com.gratia.music.ui.player.ArtistClickResolver.Outcome.ResolveRemoteByName -> {
+                                navController.navigate("artist?name=${android.net.Uri.encode(outcome.artistName)}")
+                            }
+                            is com.gratia.music.ui.player.ArtistClickResolver.Outcome.ShowMultiArtistPicker -> {
+                                multipleArtistsList = outcome.artists
+                                showMultipleArtistSelector = true
+                            }
+                            com.gratia.music.ui.player.ArtistClickResolver.Outcome.NoOp -> Unit
                         }
                     }
                 )
@@ -199,10 +196,19 @@ fun SongRow(
             Spacer(Modifier.width(8.dp))
         }
 
+        if (song.hasRemoteIdentity()) {
+            SongRowDownloadBadgeSlot(
+                song = song,
+                playerViewModel = playerViewModel,
+                onInspectProgress = { showDownloadStatus = true },
+            )
+        }
+
         // Duration. A remote row that never stated one is *unknown*, not zero:
         // printing 0:00 claimed every such track was empty. Nothing is drawn
         // until a real length is known.
         if (song.durationMs > 0) {
+            Spacer(Modifier.width(6.dp))
             Text(
                 formatTime(song.durationMs),
                 style = GratiaTheme.typography.caption,
@@ -227,11 +233,31 @@ fun SongRow(
     }
 
     if (showMenu) {
+        val isFavorite by remember(song.id) {
+            playerViewModel.favoriteSongIds
+                .map { it.contains(song.id) }
+                .distinctUntilChanged()
+        }.collectAsState(initial = song.id in playerViewModel.favoriteSongIds.value)
         // Source-aware targets: a remote track has catalogue ids to route on, a
         // local file does not — and an action that cannot be honoured is passed
         // as null so its tile is not drawn.
         val remoteAlbumId = song.providerAlbumId?.takeIf { song.hasRemoteIdentity() && it.isNotBlank() }
         val remoteArtistId = song.providerArtistId?.takeIf { song.hasRemoteIdentity() && it.isNotBlank() }
+        val librarySongIds by playerViewModel.librarySongIds.collectAsState()
+        val liveDownloadState by remember(song.id, song.providerTrackId, song.isDownloaded, song.storageProvider) {
+            if (song.hasRemoteIdentity()) {
+                playerViewModel.downloadStates
+                    .map { effectiveDownloadState(song, it, SongEntity::downloadKey) }
+                    .distinctUntilChanged()
+            } else {
+                flowOf(DownloadState.NotDownloaded)
+            }
+        }.collectAsState(
+            initial = if (song.isDownloaded) DownloadState.Downloaded else DownloadState.NotDownloaded
+        )
+        val menuPolicy = remember(song, librarySongIds) {
+            com.gratia.music.data.model.SongActionRules.menuPolicy(song, librarySongIds)
+        }
         SongMenuSheet(
             song = song,
             isFavorite = isFavorite,
@@ -246,8 +272,9 @@ fun SongRow(
             // a "Download" button that does nothing is worse than not offering
             // it. State comes from the app-wide ledger, so a row reflects a
             // download started anywhere else.
-            downloadState = playerViewModel.downloadStateFor(song),
+            downloadState = liveDownloadState,
             onDownload = { playerViewModel.downloadSong(song) },
+            onCancelDownload = { playerViewModel.cancelDownload(song) },
             onRemoveDownload = { playerViewModel.removeDownload(song) },
             onToggleLike = { playerViewModel.toggleFavorite(song) },
             // Source-aware routing: a remote track opens the remote page keyed
@@ -263,16 +290,18 @@ fun SongRow(
                 }
             },
             onGoToArtist = when {
-                remoteArtistId != null -> {
+                remoteArtistId != null && com.gratia.music.utils.ArtistParser.parseArtists(song).size <= 1 -> {
                     { navController.navigate("remote_artist/${android.net.Uri.encode(remoteArtistId)}") }
                 }
                 song.hasRemoteIdentity() -> {
                     {
-                        val parsed = com.gratia.music.utils.ArtistParser.parseArtists(song.artist)
+                        val parsed = com.gratia.music.utils.ArtistParser.parseArtists(song)
                         if (parsed.size > 1) {
                             showMenu = false
                             multipleArtistsList = parsed
                             showMultipleArtistSelector = true
+                        } else if (remoteArtistId != null) {
+                            navController.navigate("remote_artist/${android.net.Uri.encode(remoteArtistId)}")
                         }
                     }
                 }
@@ -283,10 +312,19 @@ fun SongRow(
             // an unregistered route crashes, so it is simply not offered here.
             onEditLyrics = null,
             onSongInfo = { showInfo = true },
-            onDelete = { 
-                showMenu = false
-                showDeleteConfirm = true 
-            }
+            onAddToLibrary = if (menuPolicy.showAddToLibrary) {
+                {
+                    playerViewModel.addToLibrary(song)
+                    scope.launch { snackbarHostState.showSnackbar("Added '${song.title}' to Library") }
+                }
+            } else null,
+            deleteLabel = menuPolicy.libraryRemovalLabel ?: "Remove from Library",
+            onDelete = if (menuPolicy.showLibraryRemoval) {
+                {
+                    showMenu = false
+                    showDeleteConfirm = true
+                }
+            } else null,
         )
     }
 
@@ -305,11 +343,26 @@ fun SongRow(
     }
 
     if (showDeleteConfirm) {
+        val librarySongIds by playerViewModel.librarySongIds.collectAsState()
+        val liveDownloadState by remember(song.id, song.providerTrackId, song.isDownloaded, song.storageProvider) {
+            if (song.hasRemoteIdentity()) {
+                playerViewModel.downloadStates
+                    .map { effectiveDownloadState(song, it, SongEntity::downloadKey) }
+                    .distinctUntilChanged()
+            } else {
+                flowOf(DownloadState.NotDownloaded)
+            }
+        }.collectAsState(
+            initial = if (song.isDownloaded) DownloadState.Downloaded else DownloadState.NotDownloaded
+        )
+        val menuPolicy = remember(song, librarySongIds) {
+            com.gratia.music.data.model.SongActionRules.menuPolicy(song, librarySongIds)
+        }
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             title = { 
                 androidx.compose.material3.Text(
-                    text = "Delete Song", 
+                    text = menuPolicy.removalConfirmTitle.ifBlank { "Remove from Library" }, 
                     fontFamily = com.gratia.music.ui.theme.SpaceGrotesk, 
                     fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, 
                     color = GratiaTheme.colors.textPrimary
@@ -317,7 +370,7 @@ fun SongRow(
             },
             text = { 
                 androidx.compose.material3.Text(
-                    text = "Are you sure you want to delete '${song.title}' from your library?", 
+                    text = menuPolicy.removalConfirmBody.ifBlank { "Remove '${song.title}' from your library?" }, 
                     fontFamily = com.gratia.music.ui.theme.Inter, 
                     color = GratiaTheme.colors.textSecondary
                 ) 
@@ -326,18 +379,11 @@ fun SongRow(
                 androidx.compose.material3.TextButton(
                     onClick = {
                         showDeleteConfirm = false
-                        playerViewModel.deleteSong(song) {
-                            try {
-                                val uri = android.net.Uri.parse(song.localUri)
-                                val file = java.io.File(uri.path ?: "")
-                                if (file.exists()) file.delete()
-                            } catch (e: Exception) {
-                                e.printStackTrace()
-                            }
-                        }
+                        val removedMsg = menuPolicy.removalDoneMessage.ifBlank { "Removed from Library" }
+                        playerViewModel.deleteSong(song)
                         scope.launch {
                             val result = snackbarHostState.showSnackbar(
-                                message = "Song deleted",
+                                message = removedMsg,
                                 actionLabel = "Undo",
                                 duration = androidx.compose.material3.SnackbarDuration.Short
                             )
@@ -348,7 +394,7 @@ fun SongRow(
                     },
                     colors = androidx.compose.material3.ButtonDefaults.textButtonColors(contentColor = GratiaTheme.colors.error)
                 ) {
-                    androidx.compose.material3.Text("Delete", fontFamily = com.gratia.music.ui.theme.Inter, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
+                    androidx.compose.material3.Text("Remove", fontFamily = com.gratia.music.ui.theme.Inter, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
                 }
             },
             dismissButton = {
@@ -359,7 +405,7 @@ fun SongRow(
                     androidx.compose.material3.Text("Cancel", fontFamily = com.gratia.music.ui.theme.Inter)
                 }
             },
-            containerColor = GratiaTheme.colors.surface
+            containerColor = com.gratia.music.ui.glass.LiquidGlassOverlayContainerColor(GratiaTheme.colors.surface)
         )
     }
 
@@ -368,10 +414,127 @@ fun SongRow(
             artists = multipleArtistsList,
             onArtistClick = { artistName ->
                 showMultipleArtistSelector = false
-                navController.navigate("artist?name=${android.net.Uri.encode(artistName)}")
+                when (val resolved = com.gratia.music.ui.player.ArtistClickResolver.resolveFromPicker(song, artistName)) {
+                    is com.gratia.music.ui.player.ArtistClickResolver.Outcome.OpenRemoteArtist -> {
+                        navController.navigate("remote_artist/${android.net.Uri.encode(resolved.channelId)}")
+                    }
+                    is com.gratia.music.ui.player.ArtistClickResolver.Outcome.OpenLocalArtist -> {
+                        navController.navigate("artist?name=${android.net.Uri.encode(resolved.artistName)}")
+                    }
+                    is com.gratia.music.ui.player.ArtistClickResolver.Outcome.ResolveRemoteByName -> {
+                        navController.navigate("artist?name=${android.net.Uri.encode(resolved.artistName)}")
+                    }
+                    com.gratia.music.ui.player.ArtistClickResolver.Outcome.NoOp -> Unit
+                    else -> navController.navigate("artist?name=${android.net.Uri.encode(artistName)}")
+                }
             },
             onDismissRequest = { showMultipleArtistSelector = false }
         )
+    }
+
+    if (showDownloadStatus) {
+        val liveDownloadState by remember(song.id, song.providerTrackId, song.isDownloaded, song.storageProvider) {
+            if (song.hasRemoteIdentity()) {
+                playerViewModel.downloadStates
+                    .map { effectiveDownloadState(song, it, SongEntity::downloadKey) }
+                    .distinctUntilChanged()
+            } else {
+                flowOf(DownloadState.NotDownloaded)
+            }
+        }.collectAsState(
+            initial = if (song.isDownloaded) DownloadState.Downloaded else DownloadState.NotDownloaded
+        )
+        DownloadStatusSheet(
+            song = song,
+            downloadState = liveDownloadState,
+            onCancelDownload = { playerViewModel.cancelDownload(song) },
+            onRetryDownload = { playerViewModel.downloadSong(song) },
+            onDismiss = { showDownloadStatus = false },
+        )
+    }
+}
+
+@Composable
+private fun SongRowTrackIndicatorSlot(
+    songId: String,
+    index: Int,
+    isActive: Boolean,
+    isPlaying: Boolean,
+    playerViewModel: com.gratia.music.player.PlayerViewModel,
+) {
+    val isLoading by remember(songId, playerViewModel) {
+        playerViewModel.loadingSongId
+            .map { it == songId }
+            .distinctUntilChanged()
+    }.collectAsState(initial = playerViewModel.loadingSongId.value == songId)
+    SongTrackIndexOrIndicator(
+        index = index,
+        isActive = isActive,
+        isPlaying = isPlaying,
+        isLoading = isLoading,
+    )
+}
+
+@Composable
+private fun SongRowDownloadBadgeSlot(
+    song: SongEntity,
+    playerViewModel: com.gratia.music.player.PlayerViewModel,
+    onInspectProgress: () -> Unit,
+) {
+    val liveDownloadState by remember(song.id, song.providerTrackId, song.isDownloaded, song.storageProvider, playerViewModel) {
+        playerViewModel.downloadStates
+            .map { effectiveDownloadState(song, it, SongEntity::downloadKey) }
+            .distinctUntilChanged()
+    }.collectAsState(
+        initial = if (song.isDownloaded) DownloadState.Downloaded else DownloadState.NotDownloaded
+    )
+    if (liveDownloadState is DownloadState.Resolving ||
+        liveDownloadState is DownloadState.Downloading ||
+        liveDownloadState is DownloadState.Failed
+    ) {
+        Spacer(Modifier.width(6.dp))
+        SongDownloadIndicator(
+            songTitle = song.title,
+            downloadState = liveDownloadState,
+            onDownload = { playerViewModel.downloadSong(song) },
+            onInspectProgress = onInspectProgress,
+        )
+    }
+}
+
+@Composable
+internal fun SongTrackIndexOrIndicator(
+    index: Int,
+    isActive: Boolean,
+    isPlaying: Boolean,
+    isLoading: Boolean = false,
+) {
+    val rowIsPlaying = isActive && isPlaying
+    Box(modifier = Modifier.width(24.dp), contentAlignment = Alignment.Center) {
+        when {
+            isLoading -> {
+                androidx.compose.material3.CircularProgressIndicator(
+                    modifier = Modifier
+                        .size(16.dp)
+                        .semantics {
+                            contentDescription = "Loading"
+                        },
+                    strokeWidth = 2.dp,
+                    color = GratiaTheme.colors.accent,
+                    trackColor = GratiaTheme.colors.surfaceHover,
+                )
+            }
+            isActive -> {
+                PlayingIndicator(isPaused = !rowIsPlaying)
+            }
+            else -> {
+                Text(
+                    "${index + 1}",
+                    style = GratiaTheme.typography.caption,
+                    color = GratiaTheme.colors.textSecondary,
+                )
+            }
+        }
     }
 }
 

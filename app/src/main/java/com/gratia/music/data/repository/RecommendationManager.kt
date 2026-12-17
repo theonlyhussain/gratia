@@ -17,48 +17,7 @@ class RecommendationManager(
     private val playbackHistoryDao: PlaybackHistoryDao
 ) {
     /**
-     * The Daily Mix, built from the playback timeline rather than from the
-     * songs table's lifetime aggregates.
-     *
-     * Every play in the recent [HISTORY_WINDOW] of history is a
-     * dated, measured signal — how recently it played and how much of it was
-     * heard. [DailyMixScoring] decays those signals, so the shelf reflects
-     * what the listener is listening to *now*, not what they listened to most
-     * in total. A remote track that was streamed and never saved is rebuilt
-     * from its own history snapshot, so it can appear in the mix too.
-     */
-    suspend fun getDailyMix(allSongs: List<SongEntity>, limit: Int = 20, excludeIds: Set<String> = emptySet()): List<SongEntity> = withContext(Dispatchers.IO) {
-        val recentPlays = playbackHistoryDao.recentOnce(HISTORY_WINDOW)
-        val signals = recentPlays.map {
-            DailyMixSignal(
-                songId = it.songId,
-                artist = it.artist,
-                playedAt = it.playedAt,
-                listenedSeconds = it.listenedSeconds,
-                completed = it.completed,
-            )
-        }
-
-        val candidates = mergeCandidates(allSongs, recentPlays)
-        if (candidates.isEmpty()) return@withContext emptyList()
-
-        DailyMixScoring.rank(
-            candidates = candidates,
-            signals = signals,
-            now = System.currentTimeMillis(),
-            limit = limit,
-            excludeIds = excludeIds,
-            idOf = { it.id },
-            artistOf = { it.artist },
-        )
-    }
-
-    /**
-     * The mix's candidate pool: every track the device knows, plus any track
-     * that only ever existed as a play. A streamed-but-unsaved track is still
-     * something the listener chose to hear, and its history row carries enough
-     * to play it again — dropping it here would make the mix blind to exactly
-     * the listening that never reached the songs table.
+     * Merges every track the device knows with recent playback history rows.
      */
     private fun mergeCandidates(
         allSongs: List<SongEntity>,

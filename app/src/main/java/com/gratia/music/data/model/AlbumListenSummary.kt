@@ -11,5 +11,6 @@ data class AlbumListenSummary(
     val name: String,
     val artist: String?,
     val totalSeconds: Long,
-    val artworkUrl: String? = null
+    val artworkUrl: String? = null,
+    val plays: Long = 0L,
 )

@@ -55,12 +55,16 @@ fun SettingsDownloadsScreen(
     val downloads by songRepository.getDownloaded().collectAsState(initial = emptyList())
     val downloadStates by playerViewModel.downloadStates.collectAsState()
 
+    LaunchedEffect(Unit) {
+        GratiaApp.instance.downloadManager.reconcileDownloads()
+    }
+
     var pendingDelete by remember { mutableStateOf<SongEntity?>(null) }
 
     val inFlight = remember(downloadStates) {
-        downloadStates.values.count { it is DownloadState.Downloading }
+        downloadStates.values.count { it is DownloadState.Downloading || it is DownloadState.Resolving }
     }
-    val totalBytes = remember(downloads) { downloads.sumOf { sizeBytesOf(it) } }
+    val totalBytes = remember(downloads, context) { downloads.sumOf { sizeBytesOf(context, it) } }
 
     LazyColumn(
         modifier = Modifier
@@ -203,6 +207,13 @@ fun SettingsDownloadsScreen(
             items(downloads, key = { it.id }) { song ->
                 DownloadRow(
                     song = song,
+                    onClick = {
+                        playerViewModel.playSong(
+                            song,
+                            downloads,
+                            origin = com.gratia.music.player.PlaybackOrigin.LIBRARY,
+                        )
+                    },
                     onDelete = { pendingDelete = song }
                 )
             }
@@ -239,7 +250,7 @@ fun SettingsDownloadsScreen(
                     Text("Cancel", color = GratiaTheme.colors.textSecondary)
                 }
             },
-            containerColor = GratiaTheme.colors.surface
+            containerColor = com.gratia.music.ui.glass.LiquidGlassOverlayContainerColor(GratiaTheme.colors.surface)
         )
     }
 }
@@ -247,21 +258,25 @@ fun SettingsDownloadsScreen(
 @Composable
 private fun DownloadRow(
     song: SongEntity,
+    onClick: () -> Unit,
     onDelete: () -> Unit
 ) {
     val context = LocalContext.current
-    val bytes = sizeBytesOf(song)
+    val bytes = sizeBytesOf(context, song)
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 6.dp)
             .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         CoverArtImage(
             coverArtPath = song.coverArtPath,
+            fallbackUrl = song.artworkUrl,
+            coverSource = song.coverSource,
             title = song.title,
             artist = song.artist,
             size = 48.dp,
@@ -338,9 +353,6 @@ private fun DownloadsBar(usedBytes: Long, inFlight: Int) {
     }
 }
 
-/** The on-disk size of a download: the recorded size, else the file's own length. */
-private fun sizeBytesOf(song: SongEntity): Long {
-    song.fileSizeBytes?.takeIf { it > 0 }?.let { return it }
-    val path = song.downloadPath ?: return 0L
-    return runCatching { File(path).length().takeIf { it > 0 } ?: 0L }.getOrDefault(0L)
-}
+/** The on-disk size of a download: the recorded size, MediaStore size, or file length. */
+private fun sizeBytesOf(context: android.content.Context, song: SongEntity): Long =
+    com.gratia.music.download.DownloadStore.querySizeBytes(context, song)

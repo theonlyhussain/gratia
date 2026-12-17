@@ -124,8 +124,17 @@ fun PlaylistsScreen(
                 onSave = { name, description, uri ->
                     scope.launch {
                         val newId = UUID.randomUUID().toString()
+                        val savedCover = uri?.let {
+                            com.gratia.music.ui.components.PlaylistCoverStorage.persistCustomCover(context, newId, it)
+                        }
                         playlistDao.insertPlaylist(
-                            PlaylistEntity(id = newId, name = name, createdAt = System.currentTimeMillis())
+                            PlaylistEntity(
+                                id = newId,
+                                name = name,
+                                description = description.ifBlank { null },
+                                coverArtUri = savedCover,
+                                createdAt = System.currentTimeMillis(),
+                            )
                         )
                         showCreateDialog = false
                         android.widget.Toast.makeText(context, "Playlist '$name' created", android.widget.Toast.LENGTH_SHORT).show()
@@ -134,8 +143,17 @@ fun PlaylistsScreen(
                 onAddMusic = { name, description, uri ->
                     scope.launch {
                         val newId = UUID.randomUUID().toString()
+                        val savedCover = uri?.let {
+                            com.gratia.music.ui.components.PlaylistCoverStorage.persistCustomCover(context, newId, it)
+                        }
                         playlistDao.insertPlaylist(
-                            PlaylistEntity(id = newId, name = name, createdAt = System.currentTimeMillis())
+                            PlaylistEntity(
+                                id = newId,
+                                name = name,
+                                description = description.ifBlank { null },
+                                coverArtUri = savedCover,
+                                createdAt = System.currentTimeMillis(),
+                            )
                         )
                         showCreateDialog = false
                         android.widget.Toast.makeText(context, "Playlist '$name' created", android.widget.Toast.LENGTH_SHORT).show()
@@ -153,7 +171,6 @@ fun PlaylistsScreen(
 fun PlaylistRow(playlist: PlaylistEntity, onClick: () -> Unit) {
     val playlistDao = remember { GratiaApp.instance.database.playlistDao() }
     val songs by playlistDao.getSongsForPlaylist(playlist.id).collectAsState(initial = emptyList())
-    val paths = songs.take(4).map { it.coverArtPath }
 
     GratiaCardStatic(
         modifier = Modifier.fillMaxWidth()
@@ -164,30 +181,13 @@ fun PlaylistRow(playlist: PlaylistEntity, onClick: () -> Unit) {
                 .padding(GratiaTheme.spacing.mediumSmall),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            val firstCover = songs.firstOrNull()?.coverArtPath
-            if (firstCover != null && File(firstCover).exists()) {
-                com.gratia.music.ui.components.CoverArtImage(
-                    coverArtPath = firstCover,
-                    title = playlist.name,
-                    size = 56.dp,
-                    cornerRadius = 12.dp
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .size(56.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(GratiaTheme.colors.surfaceHover),
-                    contentAlignment = Alignment.Center
-                ) {
-                    GratiaIcon(
-                        imageVector = Icons.AutoMirrored.Filled.QueueMusic,
-                        contentDescription = "Playlist",
-                        tint = GratiaTheme.colors.textSecondary,
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
-            }
+            com.gratia.music.ui.components.PlaylistArtwork(
+                playlist = playlist,
+                songs = songs,
+                size = 56.dp,
+                cornerRadius = 12.dp,
+                sizePx = com.gratia.music.ui.components.ROW_ARTWORK_PX,
+            )
             Spacer(Modifier.width(GratiaTheme.spacing.mediumLarge))
             Column {
                 GratiaText(

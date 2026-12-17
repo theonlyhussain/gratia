@@ -50,44 +50,62 @@ fun BrowseScreen(
 ) {
     val providerManager = GratiaApp.instance.providerManager
     val context = androidx.compose.ui.platform.LocalContext.current
+    val settingsDataStore = remember { com.gratia.music.data.SettingsDataStore(context) }
+    val appInstance = remember(context) { context.applicationContext as? com.gratia.music.GratiaApp }
+    val onlineDataEnabled by if (appInstance != null) {
+        appInstance.onlineDataEnabledState.collectAsState()
+    } else {
+        settingsDataStore.onlineDataEnabledFlow.collectAsState(initial = true)
+    }
+    val isOnline by com.gratia.music.data.network.NetworkMonitor.isOnline.collectAsState()
+    val isEffectiveOffline = com.gratia.music.data.local.LocalAudioAvailability.isEffectiveOffline(isOnline, onlineDataEnabled)
 
     var categories by remember {
-        mutableStateOf(providerManager.cachedBrowseCategories().orEmpty())
+        mutableStateOf(
+            if (isEffectiveOffline) emptyList()
+            else providerManager.cachedBrowseCategories().orEmpty()
+        )
     }
-    // Seeded from the covers already resolved for these categories — in this
-    // process or a previous one. The first frame Explore draws therefore has
-    // real artwork on it whenever Gratia has ever seen this taxonomy, instead
-    // of a grid of gradients waiting on a dozen browse requests.
     var artworkByCategory by remember {
         mutableStateOf(providerManager.cachedCategoryArtwork())
     }
     var isLoading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var isOffline by remember { mutableStateOf(false) }
+    var isOffline by remember { mutableStateOf(isEffectiveOffline) }
     var refreshNonce by remember { mutableStateOf(0) }
 
-    // Re-keyed on connectivity so Explore fills itself in again as soon as the
-    // network returns.
-    val isOnline by com.gratia.music.data.network.NetworkMonitor.isOnline.collectAsState()
-
-    LaunchedEffect(refreshNonce, isOnline) {
-        if (!isOnline) {
-            // Explore is entirely remote, so with no network there is nothing
-            // to draw — and a spinner would be a lie. Only surfaced when there
-            // is no cached taxonomy to keep showing.
-            isOffline = categories.isEmpty()
+    LaunchedEffect(refreshNonce, isOnline, onlineDataEnabled) {
+        if (com.gratia.music.data.local.LocalAudioAvailability.isEffectiveOffline(isOnline, onlineDataEnabled)) {
+            categories = emptyList()
+            error = null
+            isOffline = true
             isLoading = false
             return@LaunchedEffect
         }
 
-        isLoading = true
+        isLoading = categories.isEmpty() || refreshNonce > 0
         error = null
         isOffline = false
 
-        // Warm the artwork index before the taxonomy arrives, so the covers can
-        // be applied in the same frame the grid is.
-        withContext(Dispatchers.IO) { providerManager.primeCategoryArtwork() }
-        artworkByCategory = providerManager.cachedCategoryArtwork()
+        // Warm persisted taxonomy & artwork index only when memory cache is still cold.
+        if (categories.isEmpty() || artworkByCategory.isEmpty() || refreshNonce > 0) {
+            withContext(Dispatchers.IO) {
+                if (artworkByCategory.isEmpty() || refreshNonce > 0) {
+                    providerManager.primeCategoryArtwork()
+                }
+                if (categories.isEmpty()) {
+                    providerManager.primeBrowseCategoriesFromDisk()?.let { diskCategories ->
+                        if (diskCategories.isNotEmpty()) {
+                            categories = diskCategories
+                        }
+                    }
+                }
+            }
+            val latestArt = providerManager.cachedCategoryArtwork()
+            if (latestArt != artworkByCategory) {
+                artworkByCategory = latestArt
+            }
+        }
 
         val fetched = withContext(Dispatchers.IO) {
             providerManager.getBrowseCategoriesCached(forceRefresh = refreshNonce > 0)
@@ -96,7 +114,7 @@ fun BrowseScreen(
             // An empty Explore is an endpoint problem, not an empty catalogue —
             // saying so is the difference between "offline" and "broken".
             error = "Couldn't reach YouTube Music. Check your connection and try again."
-        } else {
+        } else if (fetched != categories) {
             categories = fetched
         }
         isLoading = false
@@ -106,29 +124,56 @@ fun BrowseScreen(
     // memory *and* on disk. Resolution never blocks the grid: cards render with
     // whatever cover is known and fill in as the rest arrive, and each newly
     // resolved cover is preloaded so the next screenful is already warm.
-    LaunchedEffect(categories) {
+    LaunchedEffect(categories, isEffectiveOffline) {
+        if (isEffectiveOffline || categories.isEmpty()) return@LaunchedEffect
+        val alreadyPreloadedThisProcess = appInstance?.hasPreloadedBrowseArtworkThisProcess == true
+        val allKnown = categories.all { !it.thumbnailUrl.isNullOrBlank() || !artworkByCategory[it.id].isNullOrBlank() }
+        if (alreadyPreloadedThisProcess && allKnown) return@LaunchedEffect
+
+        val pendingUpdates = mutableMapOf<String, String>()
         var preloaded = 0
-        categories.forEach { category ->
+        for (category in categories) {
             if (artworkByCategory[category.id].isNullOrBlank()) {
                 val url = withContext(Dispatchers.IO) {
                     providerManager.getCategoryArtwork(category)
                 }
                 if (!url.isNullOrBlank()) {
-                    artworkByCategory = artworkByCategory + (category.id to url)
+                    pendingUpdates[category.id] = url
+                    if (pendingUpdates.size >= 4) {
+                        artworkByCategory = artworkByCategory + pendingUpdates
+                        pendingUpdates.clear()
+                    }
                 }
             }
 
-            val href = artworkByCategory[category.id]
-            if (preloaded < ARTWORK_PRELOAD_COUNT && !href.isNullOrBlank()) {
-                preloaded++
-                preloadCategoryArtwork(context, href)
+            if (!alreadyPreloadedThisProcess) {
+                val href = category.thumbnailUrl ?: artworkByCategory[category.id] ?: pendingUpdates[category.id]
+                if (preloaded < ARTWORK_PRELOAD_COUNT && !href.isNullOrBlank()) {
+                    val alreadyCached = withContext(Dispatchers.IO) {
+                        com.gratia.music.artwork.GratiaImageLoader.hasCachedBucket(
+                            context,
+                            href,
+                            com.gratia.music.ui.components.MEDIUM_ARTWORK_PX,
+                        )
+                    }
+                    if (!alreadyCached) {
+                        preloaded++
+                        preloadCategoryArtwork(context, href)
+                    }
+                }
             }
         }
+        if (pendingUpdates.isNotEmpty()) {
+            artworkByCategory = artworkByCategory + pendingUpdates
+        }
+        appInstance?.hasPreloadedBrowseArtworkThisProcess = true
     }
 
     val bottomInset = com.gratia.music.ui.LocalBottomPadding.current
+    val gridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
 
     LazyVerticalGrid(
+        state = gridState,
         columns = GridCells.Adaptive(160.dp),
         modifier = Modifier
             .fillMaxSize()
@@ -205,7 +250,7 @@ fun BrowseScreen(
             }
         }
 
-        items(categories, key = { it.id }) { category ->
+        items(categories, key = { it.id }, contentType = { "category_tile" }) { category ->
             CategoryTile(
                 category = category,
                 artworkUrl = category.thumbnailUrl ?: artworkByCategory[category.id],
@@ -216,6 +261,11 @@ fun BrowseScreen(
         }
     }
 }
+
+private val CATEGORY_SCRIM_BRUSH = Brush.verticalGradient(
+    0.45f to Color.Transparent,
+    1f to Color.Black.copy(alpha = 0.65f)
+)
 
 /**
  * One Explore category tile.
@@ -230,22 +280,29 @@ private fun CategoryTile(
     artworkUrl: String?,
     onClick: () -> Unit
 ) {
-    val hash = kotlin.math.abs(category.id.hashCode())
-    val accent = CATEGORY_PALETTE[hash % CATEGORY_PALETTE.size]
-    val second = CATEGORY_PALETTE[(hash / CATEGORY_PALETTE.size) % CATEGORY_PALETTE.size]
+    val bgBrush = remember(category.id) {
+        val hash = kotlin.math.abs(category.id.hashCode())
+        val accent = CATEGORY_PALETTE[hash % CATEGORY_PALETTE.size]
+        val second = CATEGORY_PALETTE[(hash / CATEGORY_PALETTE.size) % CATEGORY_PALETTE.size]
+        Brush.linearGradient(listOf(accent, second))
+    }
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(112.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(Brush.linearGradient(listOf(accent, second)))
+            .background(bgBrush)
             .bounceClick(onClick = onClick),
         contentAlignment = Alignment.BottomStart
     ) {
         if (!artworkUrl.isNullOrBlank()) {
             AsyncImage(
-                model = rememberArtworkRequest(artworkUrl, LARGE_ARTWORK_PX, crossfadeMs = 250),
+                model = rememberArtworkRequest(
+                    artworkUrl,
+                    com.gratia.music.ui.components.MEDIUM_ARTWORK_PX,
+                    crossfadeMs = 250
+                ),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -253,12 +310,7 @@ private fun CategoryTile(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            0.45f to Color.Transparent,
-                            1f to Color.Black.copy(alpha = 0.65f)
-                        )
-                    )
+                    .background(CATEGORY_SCRIM_BRUSH)
             )
         }
         Text(
@@ -292,12 +344,23 @@ private const val ARTWORK_PRELOAD_COUNT = 8
  * instead of racing each other for two copies.
  */
 private fun preloadCategoryArtwork(context: android.content.Context, url: String) {
-    val sized = com.gratia.music.ui.components.artworkAtSize(url, LARGE_ARTWORK_PX) ?: return
+    val sized = com.gratia.music.ui.components.artworkAtSize(
+        url,
+        com.gratia.music.ui.components.MEDIUM_ARTWORK_PX
+    ) ?: return
+    val key = com.gratia.music.ui.components.artworkBucketCacheKey(
+        url,
+        com.gratia.music.ui.components.MEDIUM_ARTWORK_PX
+    )
     val request = ImageRequest.Builder(context)
         .data(sized)
-        .size(LARGE_ARTWORK_PX)
+        .size(com.gratia.music.ui.components.MEDIUM_ARTWORK_PX)
+        .precision(coil.size.Precision.INEXACT)
         .apply {
-            com.gratia.music.ui.components.artworkCacheKey(url)?.let { diskCacheKey(it) }
+            key?.let {
+                diskCacheKey(it)
+                memoryCacheKey(coil.memory.MemoryCache.Key(it))
+            }
         }
         .build()
     runCatching { context.imageLoader.enqueue(request) }

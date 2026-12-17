@@ -31,8 +31,21 @@ import com.gratia.music.ui.theme.SpaceGrotesk
 
 @Composable
 fun FavoritesScreen(playerViewModel: PlayerViewModel) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val settingsDataStore = remember { com.gratia.music.data.SettingsDataStore(context) }
+    val onlineDataEnabled by settingsDataStore.onlineDataEnabledFlow.collectAsState(initial = true)
+    val isOnline by com.gratia.music.data.network.NetworkMonitor.isOnline.collectAsState()
+    val isEffectiveOffline = com.gratia.music.data.local.LocalAudioAvailability.isEffectiveOffline(isOnline, onlineDataEnabled)
+
     val songRepo = remember { SongRepository(GratiaApp.instance.database.songDao()) }
-    val favorites by songRepo.getFavorites().collectAsState(initial = emptyList())
+    val favoritesRaw by songRepo.getFavorites().collectAsState(initial = emptyList())
+    val favorites = remember(favoritesRaw, isEffectiveOffline, context) {
+        if (isEffectiveOffline) {
+            favoritesRaw.filter { com.gratia.music.data.local.LocalAudioAvailability.isAudioPlayableOffline(it, context) }
+        } else {
+            favoritesRaw
+        }
+    }
     val currentSong by playerViewModel.currentSong.collectAsState()
     val isPlaying by playerViewModel.isPlaying.collectAsState()
     val view = androidx.compose.ui.platform.LocalView.current

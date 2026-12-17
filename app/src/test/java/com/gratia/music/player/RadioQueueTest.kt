@@ -36,20 +36,16 @@ class RadioQueueTest {
     // ---- The regression: Infinity Play must reach the radio -----------------
 
     @Test
-    fun `search result two is not what plays after enabling infinity play`() {
-        // The listener's flow: a search returns several songs, they tap the
-        // first, and only then do they switch Infinity Play on.
+    fun `search result single song queues only selected track followed by radio suggestions`() {
+        // Architecture Part 1 requirement: single search song creates a 1-song queue
+        // Remaining search results are not converted into a playback collection
         val search1 = remote("v1")
-        val search2 = remote("v2")
-        val search3 = remote("v3")
-        val context = listOf(search1, search2, search3)
+        val context = listOf(search1)
 
-        // Result #1 is playing; nothing was queued by hand.
         val currentIndex = 0
         val explicit = emptySet<String>()
         val generated = mutableSetOf<String>()
 
-        // The radio answers with related tracks, seed first as it usually does.
         val suggestions = RadioQueue.filterSuggestions(
             seedVideoId = "v1",
             candidates = listOf(search1, remote("r1"), remote("r2")),
@@ -63,15 +59,52 @@ class RadioQueueTest {
             addAll(context.subList(insertAt, context.size))
         }
 
-        // What the player advances onto.
         val next = queue[currentIndex + 1]
 
         assertEquals("v1's related track must follow it", "r1", next.providerTrackId)
         assertEquals("radio order must be preserved", "r2", queue[currentIndex + 2].providerTrackId)
-        assertTrue(
-            "the rest of the search results must not have jumped ahead of the radio",
-            next.id != search2.id && next.id != search3.id,
+    }
+
+    @Test
+    fun `album context tracks are never interrupted by autoplay suggestions`() {
+        // An album plays: track1 -> track2 -> track3
+        val track1 = remote("track1")
+        val track2 = remote("track2")
+        val track3 = remote("track3")
+        val albumContext = listOf(track1, track2, track3)
+
+        // While track 1 is playing, AutoPlay produces suggestions
+        val suggestions = listOf(remote("ap1"), remote("ap2"))
+        val insertAt = RadioQueue.insertionIndex(
+            queue = albumContext,
+            currentIndex = 0,
+            generatedIds = emptySet(),
+            explicitIds = emptySet()
         )
+
+        val queue = albumContext.subList(0, insertAt) + suggestions
+
+        assertEquals("AutoPlay suggestions must append to the end of the album context", 3, insertAt)
+        assertEquals("track2 must follow track1 without AutoPlay interruption", "track2", queue[1].providerTrackId)
+        assertEquals("track3 must follow track2 without AutoPlay interruption", "track3", queue[2].providerTrackId)
+        assertEquals("AutoPlay suggestions only play after album is exhausted", "ap1", queue[3].providerTrackId)
+    }
+
+    @Test
+    fun `queue entries maintain proper provenance tiers`() {
+        val userItem = QueueEntry(remote("user1"), QueueTier.USER_QUEUE)
+        val contextItem = QueueEntry(remote("album1"), QueueTier.CONTEXT, contextId = "album_123")
+        val autoplayItem = QueueEntry(remote("ap1"), QueueTier.AUTOPLAY)
+
+        val entries = listOf(contextItem, userItem, autoplayItem)
+        val split = QueueTiers.splitEntriesByTier(entries)
+
+        assertEquals(1, split.userQueue.size)
+        assertEquals("user1", split.userQueue.first().song.providerTrackId)
+        assertEquals(1, split.context.size)
+        assertEquals("album1", split.context.first().song.providerTrackId)
+        assertEquals(1, split.autoplay.size)
+        assertEquals("ap1", split.autoplay.first().song.providerTrackId)
     }
 
     // ---- Rule 1: what the listener queued by hand wins ----------------------

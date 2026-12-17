@@ -1,135 +1,114 @@
 package com.gratia.music.ui.screens
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.gratia.music.GratiaApp
 import com.gratia.music.data.repository.SongRepository
 import com.gratia.music.player.PlayerViewModel
 import com.gratia.music.player.PlaybackOrigin
-import com.gratia.music.ui.components.CoverArtImage
-import com.gratia.music.ui.components.SongRow
-import com.gratia.music.ui.components.GratiaText
-import com.gratia.music.ui.components.GratiaIcon
-import com.gratia.music.ui.components.GratiaIconButton
-import com.gratia.music.ui.components.GratiaButton
+import com.gratia.music.ui.LocalBottomPadding
+import com.gratia.music.ui.components.CollectionDetailActions
+import com.gratia.music.ui.components.CollectionDetailHeader
+import com.gratia.music.ui.components.CollectionDetailHero
+import com.gratia.music.ui.components.CollectionTrackRow
 import com.gratia.music.ui.theme.GratiaTheme
 
+/**
+ * The offline album page — the reference design for every collection page.
+ *
+ * Back control, centered square sleeve, title, artist, Play/Shuffle, then the
+ * tracks. Local files keep their own artwork in the rows: only a remote
+ * streamed track drops the thumbnail, and [CollectionTrackRow] decides that
+ * from the song's origin.
+ */
 @Composable
 fun AlbumDetailScreen(
     albumName: String,
     playerViewModel: PlayerViewModel,
     onBack: () -> Unit
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val settingsDataStore = remember { com.gratia.music.data.SettingsDataStore(context) }
+    val onlineDataEnabled by settingsDataStore.onlineDataEnabledFlow.collectAsState(initial = true)
+    val isOnline by com.gratia.music.data.network.NetworkMonitor.isOnline.collectAsState()
+    val isEffectiveOffline = com.gratia.music.data.local.LocalAudioAvailability.isEffectiveOffline(isOnline, onlineDataEnabled)
+
     val songRepo = remember { SongRepository(GratiaApp.instance.database.songDao()) }
     val allSongs by songRepo.getAllSongs().collectAsState(initial = emptyList())
-    val albumSongs = remember(allSongs, albumName) { allSongs.filter { it.album == albumName }.sortedBy { it.title } }
-    
+    val albumSongs = remember(allSongs, albumName, isEffectiveOffline, context) {
+        allSongs.filter {
+            it.album == albumName &&
+                (!isEffectiveOffline || com.gratia.music.data.local.LocalAudioAvailability.isAudioPlayableOffline(it, context))
+        }.sortedBy { it.title }
+    }
+
     val currentSong by playerViewModel.currentSong.collectAsState()
     val isPlaying by playerViewModel.isPlaying.collectAsState()
 
     val artistName = albumSongs.firstOrNull()?.artist ?: "Unknown Artist"
     val coverArtPath = albumSongs.firstOrNull()?.coverArtPath
+    val bottomInset = LocalBottomPadding.current
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(GratiaTheme.colors.background)
     ) {
-        // Header
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = GratiaTheme.spacing.medium, vertical = GratiaTheme.spacing.medium),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            GratiaIconButton(
-                icon = Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = "Back",
-                onClick = onBack,
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(GratiaTheme.colors.surface),
-                tint = GratiaTheme.colors.textSecondary
-            )
-        }
+        CollectionDetailHeader(onBack = onBack)
 
         LazyColumn(
-            contentPadding = PaddingValues(bottom = GratiaTheme.spacing.heroLarge)
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                top = GratiaTheme.spacing.small,
+                bottom = bottomInset + GratiaTheme.spacing.heroLarge
+            )
         ) {
-            item {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = GratiaTheme.spacing.large),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    CoverArtImage(
-                        coverArtPath = coverArtPath,
-                        title = albumName,
-                        artist = artistName,
-                        size = 240.dp,
-                        cornerRadius = 8.dp,
-                        fontSize = 40.sp
-                    )
-                    Spacer(Modifier.height(GratiaTheme.spacing.large))
-                    GratiaText(
-                        text = albumName,
-                        style = GratiaTheme.typography.title,
-                        color = GratiaTheme.colors.textPrimary,
-                        modifier = Modifier.fillMaxWidth(),
-                        textAlign = TextAlign.Center
-                    )
-                    GratiaText(
-                        text = artistName,
-                        style = GratiaTheme.typography.body,
-                        color = GratiaTheme.colors.accent,
-                        modifier = Modifier.fillMaxWidth(),
-                        textAlign = TextAlign.Center
-                    )
-                    Spacer(Modifier.height(GratiaTheme.spacing.medium))
-                    
-                    // Apple Style Play/Shuffle Buttons
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(top = GratiaTheme.spacing.medium),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        GratiaButton(
-                            text = "Play",
-                            icon = Icons.Default.PlayArrow,
-                            onClick = { if (albumSongs.isNotEmpty()) playerViewModel.playSong(albumSongs.first(), albumSongs, PlaybackOrigin.ALBUM) },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    Spacer(Modifier.height(GratiaTheme.spacing.large))
-                }
+            item(key = "hero") {
+                CollectionDetailHero(
+                    artwork = coverArtPath,
+                    title = albumName,
+                    subtitle = artistName,
+                )
+            }
+
+            item(key = "actions") {
+                Spacer(Modifier.height(GratiaTheme.spacing.mediumLarge))
+                // The offline album's one primary action, exactly as the
+                // reference screen has it: a wide Play, no extra pill.
+                CollectionDetailActions(
+                    onPlay = {
+                        albumSongs.firstOrNull()?.let {
+                            playerViewModel.playSong(it, albumSongs, PlaybackOrigin.ALBUM, contextTitle = albumName)
+                        }
+                    },
+                )
+                Spacer(Modifier.height(GratiaTheme.spacing.mediumSmall))
             }
 
             itemsIndexed(albumSongs, key = { _, s -> s.id }) { index, song ->
-                SongRow(
+                CollectionTrackRow(
                     song = song,
                     index = index,
                     isActive = currentSong?.id == song.id,
                     isPlaying = currentSong?.id == song.id && isPlaying,
-                    onClick = { playerViewModel.playSong(song, albumSongs, PlaybackOrigin.ALBUM) },
-                    onMoreClick = {},
-                    modifier = Modifier.padding(horizontal = GratiaTheme.spacing.large)
+                    onClick = { playerViewModel.playSong(song, albumSongs, PlaybackOrigin.ALBUM, contextTitle = albumName) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = GratiaTheme.spacing.small)
                 )
             }
         }

@@ -33,6 +33,8 @@ data class PlaybackSnapshot(
     val origin: PlaybackOrigin = PlaybackOrigin.UNKNOWN,
     /** Ids of queue rows the AutoPlay radio generated (queue tier context). */
     val autoplayIds: Set<String> = emptySet(),
+    /** Explicit queue provenance entries. */
+    val queueEntries: List<QueueEntry> = emptyList(),
     /** When this snapshot was written. Diagnostic only. */
     val savedAtMs: Long = 0L,
 ) {

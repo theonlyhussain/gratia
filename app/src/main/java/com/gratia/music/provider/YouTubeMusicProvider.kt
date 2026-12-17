@@ -153,8 +153,20 @@ class YouTubeMusicProvider : MusicProvider {
                     .filter { it.title.contains("single", ignoreCase = true) }
                     .flatMap { it.items }.map { it.toRemoteAlbumSummary() },
                 relatedArtists = artistPage.sections
-                    .filter { it.title.contains("fans", ignoreCase = true) }
-                    .flatMap { it.items }.map { RemoteArtistRef(id = it.browseId, name = it.title) },
+                    .filter {
+                        it.title.contains("fans", ignoreCase = true) ||
+                            it.title.contains("similar", ignoreCase = true) ||
+                            it.title.contains("related", ignoreCase = true)
+                    }
+                    .flatMap { it.items }
+                    .map {
+                        RemoteArtistRef(
+                            id = it.browseId,
+                            name = it.title,
+                            artworkUrl = it.thumbnailUrl,
+                            subscriberCountText = it.subtitle.takeIf { sub -> sub.isNotBlank() },
+                        )
+                    },
                 // The "Top songs" shelf header links the playlist holding the
                 // artist's complete song list — the landing page itself only
                 // carries the first handful.
@@ -245,28 +257,30 @@ class YouTubeMusicProvider : MusicProvider {
             // The header subtitle is the credit line ("Artist • 2023"), so
             // split the artist out instead of printing the whole line.
             val subtitle = header.subtitle
+            val resolvedTitle = header.title.takeIf { it.isNotBlank() }
+                ?: songs.firstOrNull()?.albumName?.takeIf { it.isNotBlank() }
+                ?: ""
+            val resolvedArtwork = header.thumbnailUrl?.takeIf { it.isNotBlank() }
+                ?: songs.firstNotNullOfOrNull { it.thumbnailUrl?.takeIf { t -> t.isNotBlank() } }
+
             RemoteAlbum(
                 id = albumId,
-                // Title, credit and cover each fall back to what the tracks
-                // themselves carry, so a header that parsed only partially still
-                // yields a usable album instead of a blank page (spec E/F).
-                title = header.title.takeIf { it.isNotBlank() }
-                    ?: songs.firstOrNull()?.albumName?.takeIf { it.isNotBlank() }
-                    ?: "",
+                title = resolvedTitle,
                 artists = artistRefsFromSubtitle(subtitle).ifEmpty {
                     songs.firstOrNull()?.let {
                         listOf(RemoteArtistRef(id = it.artistId, name = it.artist))
                     }.orEmpty()
                 },
                 year = subtitle.yearFromSubtitle(),
-                // The page's own cover is preferred; when the header did not
-                // carry one, the tracks' thumbnail is the same album art at a
-                // resolvable URL — this is why albums used to open with no
-                // artwork at all (spec E).
-                artworkUrl = header.thumbnailUrl?.takeIf { it.isNotBlank() }
-                    ?: songs.firstNotNullOfOrNull { it.thumbnailUrl?.takeIf { t -> t.isNotBlank() } },
+                artworkUrl = resolvedArtwork,
                 trackCount = songs.size.takeIf { it > 0 },
-                tracks = songs.map { it.toRemoteTrack() }
+                tracks = songs.map {
+                    it.toRemoteTrack(
+                        fallbackArtworkUrl = resolvedArtwork,
+                        fallbackAlbumName = resolvedTitle,
+                        fallbackAlbumId = albumId
+                    )
+                }
             )
         } catch (e: Exception) {
             Log.w(TAG, "getAlbum($albumId) failed: ${e.message}")
@@ -298,7 +312,23 @@ class YouTubeMusicProvider : MusicProvider {
     }
 
     override suspend fun getLyrics(trackId: String): RemoteLyrics? {
-        return null // Gratia's own lyrics-provider pipeline owns lyrics
+        val provider = com.gratia.music.lyrics.YouTubeMusicLyricsProvider()
+        val timed = provider.fetchLyricsForVideo(trackId)
+        if (timed != null) {
+            return RemoteLyrics(
+                videoId = trackId,
+                text = timed.text,
+                isSynced = true,
+                provider = timed.providerName,
+            )
+        }
+        val plain = provider.fetchPlainFallbackText(trackId) ?: return null
+        return RemoteLyrics(
+            videoId = trackId,
+            text = plain,
+            isSynced = false,
+            provider = provider.name,
+        )
     }
 
     override suspend fun getRelatedTracks(trackId: String): List<RemoteTrack> {
@@ -314,23 +344,50 @@ class YouTubeMusicProvider : MusicProvider {
     override suspend fun getHome(limit: Int): List<RemoteHomeSection> {
         return try {
             val response = Innertube.browse("FEmusic_home")
-            val shelves = InnertubeParser.parseHome(response).map { shelf ->
+            val collectedShelves = InnertubeParser.parseHome(response).toMutableList()
+            var nextToken = InnertubeParser.continuationToken(response)
+            var pages = 0
+            while (nextToken != null && collectedShelves.count { it.items.isNotEmpty() } < limit && pages < 2) {
+                val nextResponse = Innertube.browseContinuation(nextToken)
+                val nextShelves = InnertubeParser.parseHomeContinuation(nextResponse)
+                collectedShelves += nextShelves
+                nextToken = InnertubeParser.continuationToken(nextResponse)
+                pages++
+            }
+
+            val seenTitles = HashSet<String>()
+            val shelves = collectedShelves.mapNotNull { shelf ->
+                val cleanTitle = com.gratia.music.utils.TextSanitizer.stripEmojis(shelf.title)
+                    .ifBlank { "For you" }
+                if (!seenTitles.add(cleanTitle)) return@mapNotNull null
+                val entries = shelf.items.mapNotNull { item -> item.toHomeBrowseEntry() }
+                if (entries.isEmpty()) return@mapNotNull null
                 RemoteHomeSection(
-                    title = shelf.title,
-                    tracks = shelf.items.filter { !it.videoId.isNullOrBlank() }.map { it.toRemoteTrackFallback() },
-                    collections = shelf.items.filter { !it.browseId.isNullOrBlank() }.map { it.toRemotePlaylistSummary() }
+                    title = cleanTitle,
+                    tracks = entries.filterIsInstance<BrowseEntry.Track>().map { it.track },
+                    collections = entries.mapNotNull { entry ->
+                        when (entry) {
+                            is BrowseEntry.Playlist -> entry.playlist
+                            is BrowseEntry.Album -> RemotePlaylistSummary(
+                                id = entry.album.id,
+                                title = entry.album.title,
+                                author = entry.album.artists.joinToString(", ") { it.name },
+                                artworkUrl = entry.album.artworkUrl
+                            )
+                            is BrowseEntry.Artist -> RemotePlaylistSummary(
+                                id = entry.artist.id.orEmpty(),
+                                title = entry.artist.name,
+                                author = entry.artist.subscriberCountText ?: "Artist",
+                                artworkUrl = entry.artist.artworkUrl
+                            )
+                            is BrowseEntry.Track -> null
+                        }
+                    },
+                    entries = entries,
                 )
             }
-            // `take(limit)` applied to the flat list dropped whichever shelves
-            // YouTube had appended last — and the personalized shelves
-            // ("Quick picks", the Daily Mixes) are precisely the ones that sit
-            // deep in the response, so they were the ones vanishing run to run:
-            // an "intermittently missing" shelf that was actually a truncation
-            // artifact. Sorting named-but-empty shelves out and only then
-            // limiting keeps the head of the feed bounded without making the
-            // tail a coin flip.
+
             shelves
-                .filter { it.tracks.isNotEmpty() || it.collections.isNotEmpty() }
                 .take(limit)
                 .also { result ->
                     Log.d(TAG, "HOME_SHELVES parsed=${shelves.size} kept=${result.size} " +
@@ -339,6 +396,29 @@ class YouTubeMusicProvider : MusicProvider {
         } catch (e: Exception) {
             Log.w(TAG, "getHome failed: ${e.message}")
             emptyList()
+        }
+    }
+
+    private fun com.gratia.music.provider.ytmusic.model.ShelfItem.toHomeBrowseEntry(): BrowseEntry? {
+        val bid = browseId?.takeIf { it.isNotBlank() }
+        val vid = videoId?.takeIf { it.isNotBlank() }
+        val page = pageType.orEmpty()
+        return when {
+            bid == null && vid != null -> BrowseEntry.Track(toRemoteTrackFallback())
+            bid != null && ("ARTIST" in page || bid.startsWith("UC")) ->
+                BrowseEntry.Artist(
+                    RemoteArtistRef(
+                        id = bid,
+                        name = title,
+                        artworkUrl = thumbnailUrl,
+                        subscriberCountText = subtitle.takeIf { it.isNotBlank() },
+                    )
+                )
+            bid != null && ("ALBUM" in page || bid.startsWith("MPRE")) ->
+                BrowseEntry.Album(toRemoteAlbumSummary())
+            bid != null ->
+                BrowseEntry.Playlist(toRemotePlaylistSummary())
+            else -> null
         }
     }
 
@@ -416,21 +496,18 @@ class YouTubeMusicProvider : MusicProvider {
             )
     }
 
-    override suspend fun resolvePlayback(trackId: String): PlaybackSource? {
+    override suspend fun resolvePlayback(trackId: String, maxKbps: Int): PlaybackSource? {
         return try {
-            val stream = StreamResolver.resolveFull(trackId)
+            val stream = StreamResolver.resolveFull(trackId, maxKbps = maxKbps)
             PlaybackSource(
                 videoId = trackId,
                 streamUrl = stream.url,
                 mimeType = stream.mimeType,
                 format = stream.downloadExtension,
                 bitrate = stream.kbps
-                // expiresAtMs deliberately unset: the resolver holds its own
-                // short-lived URL cache, and guessing a longer validity here
-                // would let ProviderManager serve a stream Google has retired.
             )
         } catch (e: Exception) {
-            Log.w(TAG, "resolvePlayback($trackId) failed: ${e.message}")
+            Log.w(TAG, "resolvePlayback($trackId, maxKbps=$maxKbps) failed: ${e.message}")
             null
         }
     }
@@ -498,16 +575,25 @@ class YouTubeMusicProvider : MusicProvider {
         )
     }
 
-    private fun Song.toRemoteTrack(): RemoteTrack {
+    private fun Song.toRemoteTrack(
+        fallbackArtworkUrl: String? = null,
+        fallbackAlbumName: String? = null,
+        fallbackAlbumId: String? = null
+    ): RemoteTrack {
+        val resolvedAlbumName = albumName?.takeIf { it.isNotBlank() } ?: fallbackAlbumName?.takeIf { it.isNotBlank() }
+        val resolvedAlbumId = albumId?.takeIf { it.isNotBlank() } ?: fallbackAlbumId?.takeIf { it.isNotBlank() }
+        val resolvedArtwork = thumbnailUrl?.takeIf { it.isNotBlank() } ?: fallbackArtworkUrl
         return RemoteTrack(
             id = "ytm_$videoId",
             provider = MusicProviderType.YOUTUBE_MUSIC,
             title = title,
             artists = listOf(RemoteArtistRef(id = artistId, name = artist)),
-            album = albumId?.let { RemoteAlbumRef(id = it, name = albumName ?: "") },
+            album = if (resolvedAlbumId != null || resolvedAlbumName != null) {
+                RemoteAlbumRef(id = resolvedAlbumId ?: "", name = resolvedAlbumName ?: "")
+            } else null,
             durationMs = durationMillis(),
             durationText = durationText,
-            artworkUrl = thumbnailUrl,
+            artworkUrl = resolvedArtwork,
             videoId = videoId,
             isExplicit = false
         )

@@ -17,6 +17,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -40,6 +41,10 @@ import com.gratia.music.player.PlaybackOrigin
 import com.gratia.music.provider.RemoteSearchResponse
 import com.gratia.music.provider.RemoteTrackMapper
 import com.gratia.music.ui.components.*
+import com.gratia.music.ui.glass.GlassPreset
+import com.gratia.music.ui.glass.LocalLiquidGlassState
+import com.gratia.music.ui.glass.glassContentColor
+import com.gratia.music.ui.glass.liquidGlassChrome
 import com.gratia.music.ui.theme.GratiaTheme
 import com.gratia.music.ui.theme.Inter
 import com.gratia.music.ui.theme.SpaceGrotesk
@@ -76,20 +81,50 @@ fun SearchScreen(
 ) {
     val context = LocalContext.current
     val settingsDataStore = remember { SettingsDataStore(context) }
-    val searchHistory by settingsDataStore.searchHistoryFlow.collectAsState(initial = emptySet())
+    val appInstance = remember(context) { context.applicationContext as? com.gratia.music.GratiaApp }
+    val onlineDataEnabled by if (appInstance != null) {
+        appInstance.onlineDataEnabledState.collectAsState()
+    } else {
+        settingsDataStore.onlineDataEnabledFlow.collectAsState(initial = true)
+    }
+    val isOnline by com.gratia.music.data.network.NetworkMonitor.isOnline.collectAsState()
+    val isEffectiveOffline = com.gratia.music.data.local.LocalAudioAvailability.isEffectiveOffline(isOnline, onlineDataEnabled)
+    val searchHistoryEntries by if (appInstance != null) {
+        appInstance.searchHistoryEntriesState.collectAsState()
+    } else {
+        settingsDataStore.searchHistoryEntriesFlow.collectAsState(initial = emptyList())
+    }
 
     val songRepo = remember { SongRepository(GratiaApp.instance.database.songDao()) }
-    var query by remember { mutableStateOf("") }
-    val localResults by songRepo.search(query.ifBlank { "§§NOMATCH§§" }).collectAsState(initial = emptyList())
-    val genres by songRepo.getDistinctGenres().collectAsState(initial = null)
-    val currentSong by playerViewModel.currentSong.collectAsState()
-    val isPlaying by playerViewModel.isPlaying.collectAsState()
-    val favoriteSongIds by playerViewModel.favoriteSongIds.collectAsState()
+    var query by rememberSaveable { mutableStateOf("") }
+    var debouncedLocalQuery by rememberSaveable { mutableStateOf("") }
+    LaunchedEffect(query) {
+        if (query.isBlank()) {
+            debouncedLocalQuery = ""
+        } else {
+            delay(150)
+            debouncedLocalQuery = query.trim()
+        }
+    }
+    val localResults by remember(debouncedLocalQuery, songRepo) {
+        if (debouncedLocalQuery.isBlank()) {
+            kotlinx.coroutines.flow.flowOf(emptyList())
+        } else {
+            songRepo.search(debouncedLocalQuery)
+        }
+    }.collectAsState(initial = emptyList())
+    val snackbarHostState = com.gratia.music.ui.LocalSnackbarHostState.current
     val scope = rememberCoroutineScope()
     var lyricsMatchIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
-    var selectedFilter by remember { mutableStateOf(SearchFilterType.ALL) }
-    var remoteSearchResponse by remember { mutableStateOf<RemoteSearchResponse?>(null) }
+    var selectedFilter by rememberSaveable { mutableStateOf(SearchFilterType.ALL) }
+    val initialSearchCacheKey = "${query.trim()}|${selectedFilter.name}"
+    var remoteSearchResponse by remember {
+        mutableStateOf(
+            if (isEffectiveOffline) null
+            else appInstance?.takeIf { it.cachedSearchKey == initialSearchCacheKey }?.cachedSearchResponse
+        )
+    }
     var isSearchingRemote by remember { mutableStateOf(false) }
     var remoteError by remember { mutableStateOf<String?>(null) }
     // Bumped by Retry so the search effect re-runs for the same query.
@@ -98,10 +133,11 @@ fun SearchScreen(
     var showAddToPlaylistFor by remember { mutableStateOf<SongEntity?>(null) }
 
     // Local lyric-text matches are a supplement, not a primary result set.
-    LaunchedEffect(query) {
-        if (query.length >= 2) {
-            scope.launch {
-                lyricsMatchIds = songRepo.searchByLyrics(query).map { it.id }.toSet()
+    LaunchedEffect(debouncedLocalQuery) {
+        if (debouncedLocalQuery.length >= 2) {
+            delay(200)
+            lyricsMatchIds = withContext(Dispatchers.IO) {
+                songRepo.searchByLyrics(debouncedLocalQuery).mapTo(HashSet()) { it.id }
             }
         } else {
             lyricsMatchIds = emptySet()
@@ -111,7 +147,24 @@ fun SearchScreen(
     // ── Remote-first search ────────────────────────────────────────────────
     // Every search hits the catalogue. Local/on-device matches are shown as a
     // secondary section, so search reads as "music search", not "which library".
-    LaunchedEffect(query, selectedFilter, searchNonce) {
+    LaunchedEffect(query, selectedFilter, searchNonce, isOnline, onlineDataEnabled) {
+        if (com.gratia.music.data.local.LocalAudioAvailability.isEffectiveOffline(isOnline, onlineDataEnabled)) {
+            remoteSearchResponse = null
+            remoteError = null
+            isSearchingRemote = false
+            return@LaunchedEffect
+        }
+        val cacheKey = "${query.trim()}|${selectedFilter.name}"
+        if (query.length >= 2 &&
+            searchNonce == 0 &&
+            appInstance?.cachedSearchKey == cacheKey &&
+            appInstance.cachedSearchResponse != null
+        ) {
+            remoteSearchResponse = appInstance.cachedSearchResponse
+            remoteError = null
+            isSearchingRemote = false
+            return@LaunchedEffect
+        }
         if (query.length >= 2) {
             isSearchingRemote = true
             remoteError = null
@@ -124,9 +177,14 @@ fun SearchScreen(
                 SearchFilterType.ALL -> null
             }
             try {
-                remoteSearchResponse = withContext(Dispatchers.IO) {
+                val result = withContext(Dispatchers.IO) {
                     GratiaApp.instance.providerManager.youtubeMusicProvider
                         .search(query, filterParam, limit = 25)
+                }
+                remoteSearchResponse = result
+                appInstance?.let { app ->
+                    app.cachedSearchKey = cacheKey
+                    app.cachedSearchResponse = result
                 }
             } catch (e: Exception) {
                 Log.e("SearchScreen", "Remote search error: ${e.message}")
@@ -141,14 +199,28 @@ fun SearchScreen(
         }
     }
 
-    // ── Local / on-device matches ──────────────────────────────────────────
-    // Local-only for this section: a downloaded remote track already appears in
-    // the catalogue results above, so showing it here would duplicate it.
-    val onDeviceMatches = remember(localResults, query, lyricsMatchIds) {
-        if (query.isBlank()) return@remember emptyList<SongEntity>()
-        localResults
-            .filter { it.musicSource == com.gratia.music.data.model.MusicSource.LOCAL || it.id in lyricsMatchIds }
-            .sortedByDescending { relevanceScore(query, it.title, it.artist, it.album) }
+    // ── Local / on-device matches (evaluated on IO to keep search typing smooth) ─
+    val onDeviceMatches by produceState(
+        initialValue = emptyList<SongEntity>(),
+        key1 = localResults,
+        key2 = query,
+        key3 = lyricsMatchIds,
+    ) {
+        if (query.isBlank()) {
+            value = emptyList()
+            return@produceState
+        }
+        value = withContext(Dispatchers.IO) {
+            localResults
+                .filter {
+                    if (isEffectiveOffline) {
+                        com.gratia.music.data.local.LocalAudioAvailability.isAudioPlayableOffline(it, context)
+                    } else {
+                        it.musicSource == com.gratia.music.data.model.MusicSource.LOCAL || it.id in lyricsMatchIds
+                    }
+                }
+                .sortedByDescending { relevanceScore(query, it.title, it.artist, it.album) }
+        }
     }
 
     val remoteSongs = remember(remoteSearchResponse, query) {
@@ -177,7 +249,7 @@ fun SearchScreen(
                     // "Creep" → Radiohead case, spec A).
                     artistNameScore(query, artist.name) +
                         if (!boostName.isNullOrBlank() &&
-                            normalizeForMatch(artist.name).contains(normalizeForMatch(boostName))
+                            com.gratia.music.utils.ArtistParser.artistsMatch(boostName, artist.name)
                         ) 60 else 0
                 }
             )
@@ -202,6 +274,9 @@ fun SearchScreen(
     }
 
     selectedSongForMenu?.let { song ->
+        val favoriteSongIds by playerViewModel.favoriteSongIds.collectAsState()
+        val librarySongIds by playerViewModel.librarySongIds.collectAsState()
+        val showAdd = song.id !in librarySongIds && !song.isDownloaded && !song.isFavorite
         SongMenuSheet(
             song = song,
             isFavorite = favoriteSongIds.contains(song.id),
@@ -216,6 +291,12 @@ fun SearchScreen(
             downloadState = playerViewModel.downloadStateFor(song),
             onDownload = { playerViewModel.downloadSong(song) },
             onRemoveDownload = { playerViewModel.removeDownload(song) },
+            onAddToLibrary = if (showAdd) {
+                {
+                    playerViewModel.addToLibrary(song)
+                    scope.launch { snackbarHostState.showSnackbar("Added '${song.title}' to Library") }
+                }
+            } else null,
             onGoToArtist = song.providerArtistId?.takeIf { it.isNotBlank() }?.let { id ->
                 { selectedSongForMenu = null; onNavigateToRemoteArtist(id) }
             },
@@ -240,21 +321,33 @@ fun SearchScreen(
     ) {
         AppleLargeTitleHeader(title = "Search")
 
+        val glassState = LocalLiquidGlassState.current
         // Search Bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 24.dp, vertical = 6.dp)
-                .height(38.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(GratiaTheme.colors.surface),
+                .height(if (glassState.isActive) 44.dp else 38.dp)
+                .then(
+                    if (glassState.isActive) {
+                        Modifier.liquidGlassChrome(
+                            shape = CircleShape,
+                            preset = GlassPreset.SEARCH_SURFACE,
+                            useBackdropCapture = false,
+                        )
+                    } else {
+                        Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(GratiaTheme.colors.surface)
+                    }
+                ),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
                 imageVector = Icons.Default.Search,
                 contentDescription = null,
-                tint = GratiaTheme.colors.textSecondary,
-                modifier = Modifier.padding(start = 8.dp).size(20.dp)
+                tint = if (glassState.isActive) glassContentColor().copy(alpha = 0.72f) else GratiaTheme.colors.textSecondary,
+                modifier = Modifier.padding(start = if (glassState.isActive) 14.dp else 8.dp).size(20.dp)
             )
 
             Box(modifier = Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.CenterStart) {
@@ -309,21 +402,44 @@ fun SearchScreen(
                 contentPadding = PaddingValues(horizontal = 24.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(SearchFilterType.entries) { filter ->
+                items(SearchFilterType.entries, key = { it.name }) { filter ->
                     val isSelected = selectedFilter == filter
-                    Surface(
-                        modifier = Modifier.clickable { selectedFilter = filter },
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (isSelected) GratiaTheme.colors.textPrimary else GratiaTheme.colors.surface,
-                    ) {
-                        GratiaText(
-                            text = filter.label,
-                            style = GratiaTheme.typography.caption.copy(
-                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
-                            ),
-                            color = if (isSelected) GratiaTheme.colors.background else GratiaTheme.colors.textPrimary,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-                        )
+                    val accent = GratiaTheme.colors.accent
+                    if (glassState.isActive) {
+                        Box(
+                            modifier = Modifier
+                                .liquidGlassChrome(
+                                    shape = CircleShape,
+                                    preset = GlassPreset.FILTER_CHIP,
+                                    tintColor = if (isSelected) accent.copy(alpha = 0.24f) else Color.Unspecified,
+                                    useBackdropCapture = false,
+                                )
+                                .clickable { selectedFilter = filter }
+                        ) {
+                            GratiaText(
+                                text = filter.label,
+                                style = GratiaTheme.typography.caption.copy(
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                                ),
+                                color = if (isSelected) accent else glassContentColor(),
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                            )
+                        }
+                    } else {
+                        Surface(
+                            modifier = Modifier.clickable { selectedFilter = filter },
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (isSelected) GratiaTheme.colors.textPrimary else GratiaTheme.colors.surface,
+                        ) {
+                            GratiaText(
+                                text = filter.label,
+                                style = GratiaTheme.typography.caption.copy(
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                                ),
+                                color = if (isSelected) GratiaTheme.colors.background else GratiaTheme.colors.textPrimary,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -332,17 +448,40 @@ fun SearchScreen(
 
         if (query.isBlank()) {
             SearchLanding(
-                searchHistory = searchHistory,
-                genres = genres,
-                onHistoryClick = { query = it },
-                onRemoveHistory = { scope.launch { settingsDataStore.removeSearchHistory(it) } },
+                entries = searchHistoryEntries,
+                onEntryClick = { entry ->
+                    when (entry.kind) {
+                        SettingsDataStore.SearchHistoryKind.SONG -> {
+                            entry.song?.let { rememberedSong ->
+                                scope.launch { settingsDataStore.addSearchHistoryEntry(entry) }
+                                playerViewModel.playSong(rememberedSong, listOf(rememberedSong), PlaybackOrigin.SEARCH)
+                            } ?: run { query = entry.title }
+                        }
+                        SettingsDataStore.SearchHistoryKind.ALBUM -> {
+                            entry.browseId?.takeIf { it.isNotBlank() }?.let { albumId ->
+                                scope.launch { settingsDataStore.addSearchHistoryEntry(entry) }
+                                onNavigateToRemoteAlbum(albumId)
+                            } ?: run { query = entry.title }
+                        }
+                        SettingsDataStore.SearchHistoryKind.ARTIST -> {
+                            entry.browseId?.takeIf { it.isNotBlank() }?.let { artistId ->
+                                scope.launch { settingsDataStore.addSearchHistoryEntry(entry) }
+                                onNavigateToRemoteArtist(artistId)
+                            } ?: run { query = entry.title }
+                        }
+                        SettingsDataStore.SearchHistoryKind.QUERY -> {
+                            query = entry.title
+                        }
+                    }
+                },
+                onRemoveEntry = { entry -> scope.launch { settingsDataStore.removeSearchHistoryEntry(entry.key) } },
                 onClearHistory = { scope.launch { settingsDataStore.clearSearchHistory() } },
-                onGenreClick = onNavigateToGenre
             )
         } else {
             SearchResults(
                 query = query,
                 filter = selectedFilter,
+                isEffectiveOffline = isEffectiveOffline,
                 isSearchingRemote = isSearchingRemote,
                 remoteError = remoteError,
                 onRetry = { remoteSearchResponse = null; searchNonce++ },
@@ -353,20 +492,62 @@ fun SearchScreen(
                 remotePlaylists = remotePlaylists,
                 onDeviceMatches = onDeviceMatches,
                 lyricsMatchIds = lyricsMatchIds,
-                currentSongId = currentSong?.id,
-                isPlaying = isPlaying,
+                playerViewModel = playerViewModel,
                 onPlaySong = { song, queue ->
-                    scope.launch { settingsDataStore.addSearchHistory(query) }
+                    scope.launch {
+                        settingsDataStore.addSearchHistoryEntry(
+                            SettingsDataStore.SearchHistoryEntry(
+                                kind = SettingsDataStore.SearchHistoryKind.SONG,
+                                key = "song:${song.id}",
+                                title = song.title,
+                                subtitle = song.artist,
+                                artworkUrl = song.artworkUrl ?: song.coverArtPath,
+                                song = song,
+                            )
+                        )
+                    }
                     playerViewModel.playSong(song, queue, PlaybackOrigin.SEARCH)
                 },
                 onMoreClick = { selectedSongForMenu = it },
-                onNavigateToRemoteArtist = {
-                    scope.launch { settingsDataStore.addSearchHistory(query) }
-                    onNavigateToRemoteArtist(it)
+                onNavigateToRemoteArtist = { artistId ->
+                    val ref = remoteArtists.firstOrNull { it.id == artistId }
+                    scope.launch {
+                        if (ref != null) {
+                            settingsDataStore.addSearchHistoryEntry(
+                                SettingsDataStore.SearchHistoryEntry(
+                                    kind = SettingsDataStore.SearchHistoryKind.ARTIST,
+                                    key = "artist:${artistId}",
+                                    title = ref.name,
+                                    subtitle = "Artist",
+                                    artworkUrl = ref.artworkUrl,
+                                    browseId = artistId,
+                                )
+                            )
+                        } else {
+                            settingsDataStore.addSearchHistory(query)
+                        }
+                    }
+                    onNavigateToRemoteArtist(artistId)
                 },
-                onNavigateToRemoteAlbum = {
-                    scope.launch { settingsDataStore.addSearchHistory(query) }
-                    onNavigateToRemoteAlbum(it)
+                onNavigateToRemoteAlbum = { albumId ->
+                    val ref = remoteAlbums.firstOrNull { it.id == albumId }
+                    scope.launch {
+                        if (ref != null) {
+                            settingsDataStore.addSearchHistoryEntry(
+                                SettingsDataStore.SearchHistoryEntry(
+                                    kind = SettingsDataStore.SearchHistoryKind.ALBUM,
+                                    key = "album:${albumId}",
+                                    title = ref.title,
+                                    subtitle = ref.artists.joinToString(", ") { it.name },
+                                    artworkUrl = ref.artworkUrl,
+                                    browseId = albumId,
+                                )
+                            )
+                        } else {
+                            settingsDataStore.addSearchHistory(query)
+                        }
+                    }
+                    onNavigateToRemoteAlbum(albumId)
                 },
                 onNavigateToRemotePlaylist = {
                     scope.launch { settingsDataStore.addSearchHistory(query) }
@@ -379,14 +560,12 @@ fun SearchScreen(
 
 @Composable
 private fun SearchLanding(
-    searchHistory: Set<String>,
-    genres: List<String>?,
-    onHistoryClick: (String) -> Unit,
-    onRemoveHistory: (String) -> Unit,
+    entries: List<SettingsDataStore.SearchHistoryEntry>,
+    onEntryClick: (SettingsDataStore.SearchHistoryEntry) -> Unit,
+    onRemoveEntry: (SettingsDataStore.SearchHistoryEntry) -> Unit,
     onClearHistory: () -> Unit,
-    onGenreClick: (String) -> Unit
 ) {
-    if (searchHistory.isEmpty() && genres.isNullOrEmpty()) {
+    if (entries.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             EmptyStateView(
                 icon = Icons.Default.Search,
@@ -402,68 +581,97 @@ private fun SearchLanding(
         modifier = Modifier.fillMaxWidth(),
         contentPadding = PaddingValues(bottom = bottomInset + GratiaTheme.spacing.heroLarge)
     ) {
-        if (searchHistory.isNotEmpty()) {
-            item {
-                AppleSectionHeader(
-                    title = "Recent Searches",
-                    action = {
-                        GratiaText(
-                            text = "Clear",
-                            style = GratiaTheme.typography.body.copy(fontWeight = FontWeight.Medium),
-                            color = GratiaTheme.colors.accent,
-                            modifier = Modifier.clickable { onClearHistory() }.padding(4.dp)
-                        )
-                    }
-                )
-            }
-            items(searchHistory.toList().reversed()) { historyQuery ->
-                AppleListRow(
-                    title = historyQuery,
-                    leadingContent = {
-                        Icon(
-                            imageVector = Icons.Default.Search,
-                            contentDescription = null,
-                            tint = GratiaTheme.colors.textSecondary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    },
-                    trailingContent = {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Remove",
-                            tint = GratiaTheme.colors.textSecondary,
-                            modifier = Modifier
-                                .size(20.dp)
-                                .clickable { onRemoveHistory(historyQuery) }
-                                .padding(2.dp)
-                        )
-                    },
-                    onClick = { onHistoryClick(historyQuery) }
-                )
-            }
+        item(key = "recent_header") {
+            AppleSectionHeader(
+                title = "Recent Searches",
+                action = {
+                    GratiaText(
+                        text = "Clear",
+                        style = GratiaTheme.typography.body.copy(fontWeight = FontWeight.Medium),
+                        color = GratiaTheme.colors.accent,
+                        modifier = Modifier.clickable { onClearHistory() }.padding(4.dp)
+                    )
+                }
+            )
         }
-
-        if (!genres.isNullOrEmpty()) {
-            item {
-                Spacer(Modifier.height(8.dp))
-                AppleSectionHeader(title = "Browse Categories")
-                Spacer(Modifier.height(8.dp))
+        items(entries, key = { it.key }) { entry ->
+            val subtitleText = when (entry.kind) {
+                SettingsDataStore.SearchHistoryKind.SONG ->
+                    entry.subtitle?.takeIf { it.isNotBlank() }?.let { "Song · $it" } ?: "Song"
+                SettingsDataStore.SearchHistoryKind.ALBUM ->
+                    entry.subtitle?.takeIf { it.isNotBlank() }?.let { "Album · $it" } ?: "Album"
+                SettingsDataStore.SearchHistoryKind.ARTIST -> "Artist"
+                SettingsDataStore.SearchHistoryKind.QUERY -> null
             }
-            items(genres.chunked(2)) { rowGenres ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    for (genre in rowGenres) {
-                        Box(modifier = Modifier.weight(1f)) {
-                            GenreCard(genre = genre, onClick = { onGenreClick(genre) })
+            AppleListRow(
+                title = entry.title,
+                subtitle = subtitleText,
+                leadingContent = {
+                    when {
+                        entry.kind == SettingsDataStore.SearchHistoryKind.QUERY -> {
+                            Icon(
+                                imageVector = Icons.Default.Search,
+                                contentDescription = null,
+                                tint = GratiaTheme.colors.textSecondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        !entry.artworkUrl.isNullOrBlank() -> {
+                            val shape = if (entry.kind == SettingsDataStore.SearchHistoryKind.ARTIST) {
+                                CircleShape
+                            } else {
+                                RoundedCornerShape(6.dp)
+                            }
+                            AsyncImage(
+                                model = rememberArtworkRequest(
+                                    entry.artworkUrl,
+                                    com.gratia.music.ui.components.ROW_ARTWORK_PX,
+                                    crossfadeMs = 0
+                                ),
+                                contentDescription = entry.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(shape)
+                                    .background(GratiaTheme.colors.surface)
+                            )
+                        }
+                        else -> {
+                            val shape = if (entry.kind == SettingsDataStore.SearchHistoryKind.ARTIST) {
+                                CircleShape
+                            } else {
+                                RoundedCornerShape(6.dp)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(shape)
+                                    .background(GratiaTheme.colors.surface),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = entry.title.take(1).uppercase(),
+                                    fontFamily = SpaceGrotesk,
+                                    fontWeight = FontWeight.Bold,
+                                    color = GratiaTheme.colors.textSecondary,
+                                )
+                            }
                         }
                     }
-                    if (rowGenres.size == 1) Spacer(modifier = Modifier.weight(1f))
-                }
-            }
+                },
+                trailingContent = {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Remove",
+                        tint = GratiaTheme.colors.textSecondary,
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clickable { onRemoveEntry(entry) }
+                            .padding(2.dp)
+                    )
+                },
+                onClick = { onEntryClick(entry) }
+            )
         }
     }
 }
@@ -472,6 +680,7 @@ private fun SearchLanding(
 private fun SearchResults(
     query: String,
     filter: SearchFilterType,
+    isEffectiveOffline: Boolean,
     isSearchingRemote: Boolean,
     remoteError: String?,
     onRetry: () -> Unit,
@@ -483,33 +692,43 @@ private fun SearchResults(
     remotePlaylists: List<com.gratia.music.provider.RemotePlaylistSummary>,
     onDeviceMatches: List<SongEntity>,
     lyricsMatchIds: Set<String>,
-    currentSongId: String?,
-    isPlaying: Boolean,
+    playerViewModel: PlayerViewModel,
     onPlaySong: (SongEntity, List<SongEntity>) -> Unit,
     onMoreClick: (SongEntity) -> Unit,
     onNavigateToRemoteArtist: (String) -> Unit,
     onNavigateToRemoteAlbum: (String) -> Unit,
     onNavigateToRemotePlaylist: (String) -> Unit
 ) {
+    val currentSong by playerViewModel.currentSong.collectAsState()
+    val isPlaying by playerViewModel.isPlaying.collectAsState()
+    val currentSongId = currentSong?.id
     val showSongs = filter == SearchFilterType.ALL || filter == SearchFilterType.SONGS
     val showArtists = filter == SearchFilterType.ALL || filter == SearchFilterType.ARTISTS
     val showAlbums = filter == SearchFilterType.ALL || filter == SearchFilterType.ALBUMS
     val showPlaylists = filter == SearchFilterType.ALL || filter == SearchFilterType.PLAYLISTS
 
-    val hasAny = (showSongs && remoteSongs.isNotEmpty()) ||
-        (showArtists && remoteArtists.isNotEmpty()) ||
-        (showAlbums && remoteAlbums.isNotEmpty()) ||
-        (showPlaylists && remotePlaylists.isNotEmpty()) ||
-        (filter == SearchFilterType.ALL && onDeviceMatches.isNotEmpty())
+    val hasAny = (!isEffectiveOffline && showSongs && remoteSongs.isNotEmpty()) ||
+        (!isEffectiveOffline && showArtists && remoteArtists.isNotEmpty()) ||
+        (!isEffectiveOffline && showAlbums && remoteAlbums.isNotEmpty()) ||
+        (!isEffectiveOffline && showPlaylists && remotePlaylists.isNotEmpty()) ||
+        (onDeviceMatches.isNotEmpty())
 
     if (!hasAny && !isSearchingRemote) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             EmptyStateView(
                 icon = Icons.Default.Search,
-                headline = if (remoteError != null) "Couldn't search" else "No results for \"$query\"",
-                description = remoteError ?: "Try another search term.",
-                actionLabel = if (remoteError != null) "Retry" else null,
-                onActionClick = if (remoteError != null) onRetry else null
+                headline = when {
+                    isEffectiveOffline -> "Offline — No Local Matches"
+                    remoteError != null -> "Couldn't search"
+                    else -> "No results for \"$query\""
+                },
+                description = when {
+                    isEffectiveOffline -> "No playable offline tracks matched \"$query\"."
+                    remoteError != null -> remoteError
+                    else -> "Try another search term."
+                },
+                actionLabel = if (!isEffectiveOffline && remoteError != null) "Retry" else null,
+                onActionClick = if (!isEffectiveOffline && remoteError != null) onRetry else null
             )
         }
         return
@@ -542,7 +761,7 @@ private fun SearchResults(
                     contentPadding = PaddingValues(horizontal = 20.dp),
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    items(remoteAlbums) { album ->
+                    itemsIndexed(remoteAlbums, key = { idx, album -> "${idx}_${album.id}" }) { _, album ->
                         ArtworkCard(
                             title = album.title,
                             subtitle = album.artists.joinToString(", ") { it.name },
@@ -563,7 +782,7 @@ private fun SearchResults(
                     contentPadding = PaddingValues(horizontal = 20.dp),
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    items(remotePlaylists) { playlist ->
+                    itemsIndexed(remotePlaylists, key = { idx, playlist -> "${idx}_${playlist.id}" }) { _, playlist ->
                         ArtworkCard(
                             title = playlist.title,
                             subtitle = playlist.author ?: "",
@@ -582,13 +801,13 @@ private fun SearchResults(
                 Spacer(Modifier.height(12.dp))
                 AppleSectionHeader(title = "On Device")
             }
-            itemsIndexed(onDeviceMatches, key = { _, s -> "local_${s.id}" }) { index, song ->
+            itemsIndexed(onDeviceMatches, key = { _, s -> "local_${s.id}" }, contentType = { _, _ -> "song_row" }) { index, song ->
                 SongRow(
                     song = song,
                     index = index,
                     isActive = currentSongId == song.id,
                     isPlaying = currentSongId == song.id && isPlaying,
-                    onClick = { onPlaySong(song, onDeviceMatches) },
+                    onClick = { onPlaySong(song, listOf(song)) },
                     onMoreClick = { onMoreClick(song) },
                     badge = if (song.id in lyricsMatchIds) "Lyrics match" else null,
                     modifier = Modifier.padding(horizontal = 8.dp)
@@ -615,7 +834,7 @@ private fun LazyListScope.searchSongsSection(
         if (topSpacing > 0.dp) Spacer(Modifier.height(topSpacing))
         AppleSectionHeader(title = "Songs")
     }
-    itemsIndexed(remoteSongs, key = { _, s -> "remote_${s.id}" }) { index, song ->
+    itemsIndexed(remoteSongs, key = { _, s -> "remote_${s.id}" }, contentType = { _, _ -> "song_row" }) { index, song ->
         SongRow(
             song = song,
             index = index,
@@ -644,7 +863,7 @@ private fun LazyListScope.searchArtistsSection(
             contentPadding = PaddingValues(horizontal = 20.dp),
             horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            items(remoteArtists) { artistRef ->
+            itemsIndexed(remoteArtists, key = { idx, artistRef -> "${idx}_${artistRef.id ?: artistRef.name}" }) { _, artistRef ->
                 ArtistCard(
                     name = artistRef.name,
                     artworkUrl = artistRef.artworkUrl,
@@ -746,43 +965,5 @@ private fun ArtworkCard(
                 overflow = TextOverflow.Ellipsis
             )
         }
-    }
-}
-
-@Composable
-private fun GenreCard(
-    genre: String,
-    onClick: () -> Unit
-) {
-    val hash = abs(genre.hashCode())
-    val palette = listOf(
-        listOf(Color(0xFF810100), Color(0xFFA65D03)),
-        listOf(Color(0xFF1DB954), Color(0xFF0D7041)),
-        listOf(Color(0xFF2D46B9), Color(0xFF1F3179)),
-        listOf(Color(0xFF8B4513), Color(0xFFA0522D)),
-        listOf(Color(0xFF6B3FA0), Color(0xFF9C27B0)),
-        listOf(Color(0xFF00838F), Color(0xFF006064)),
-        listOf(Color(0xFFE65100), Color(0xFFBF360C)),
-        listOf(Color(0xFF283593), Color(0xFF1A237E)),
-    )
-    val gradientColors = palette[hash % palette.size]
-
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(100.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(Brush.linearGradient(gradientColors))
-            .bounceClick { onClick() }
-            .padding(16.dp),
-        contentAlignment = Alignment.BottomStart
-    ) {
-        Text(
-            text = genre,
-            fontFamily = SpaceGrotesk,
-            fontWeight = FontWeight.Bold,
-            fontSize = 18.sp,
-            color = Color.White
-        )
     }
 }

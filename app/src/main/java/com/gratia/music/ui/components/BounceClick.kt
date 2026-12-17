@@ -5,11 +5,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.IndicationNodeFactory
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.InteractionSource
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.node.DelegatableNode
@@ -58,11 +55,8 @@ private class BounceIndicationNode(
  */
 fun Modifier.bounceClick(
     onClick: () -> Unit
-): Modifier = composed {
-    val interactionSource = remember { MutableInteractionSource() }
-    this.clickable(
-        interactionSource = interactionSource,
-        indication = BounceIndication,
-        onClick = onClick
-    )
-}
+): Modifier = this.clickable(
+    interactionSource = null,
+    indication = BounceIndication,
+    onClick = onClick
+)

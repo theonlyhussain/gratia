@@ -38,6 +38,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     val currentTimeMs = playerManager.currentTimeMs
     val durationMs = playerManager.durationMs
     val queue = playerManager.queue
+    val queueEntries = playerManager.queueEntries
+    val playbackContextTitle = playerManager.playbackContextTitle
     val shuffleEnabled = playerManager.shuffleEnabled
     val repeatMode = playerManager.repeatMode
     val autoplayEnabled = playerManager.autoplayEnabled
@@ -74,18 +76,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     /** Convenience read for non-compose call sites. */
     val isPlayerExpanded: Boolean get() = _presentation.value is PlayerPresentationState.Expanded
 
-    private val _dailyMixSongs = MutableStateFlow<List<SongEntity>>(emptyList())
-    val dailyMixSongs: StateFlow<List<SongEntity>> = _dailyMixSongs.asStateFlow()
-    private var isDailyMixActive = false
-
     private val _lyricsOverlayOpen = MutableStateFlow(false)
     val lyricsOverlayOpen: StateFlow<Boolean> = _lyricsOverlayOpen.asStateFlow()
 
     val currentLyrics: StateFlow<LyricsEntity?> = lyricsManager.currentLyrics
     val isLyricsLoading: StateFlow<Boolean> = lyricsManager.isLoading
+    val isLyricsRefreshing: StateFlow<Boolean> = lyricsManager.isRefreshing
 
-    private val _artistInfos = MutableStateFlow<Map<String, com.gratia.music.data.repository.ArtistInfo?>>(emptyMap())
-    val artistInfos: StateFlow<Map<String, com.gratia.music.data.repository.ArtistInfo?>> = _artistInfos.asStateFlow()
+    val loadState = playerManager.loadState
+    val loadingSongId = playerManager.loadingSongId
 
     val sleepTimerActive = sleepTimerManager.isActive
     val sleepTimerRemainingMs = sleepTimerManager.remainingMs
@@ -95,10 +94,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val _favoriteSongIds = MutableStateFlow<Set<String>>(emptySet())
     val favoriteSongIds: StateFlow<Set<String>> = _favoriteSongIds.asStateFlow()
 
+    private val _librarySongIds = MutableStateFlow<Set<String>>(emptySet())
+    val librarySongIds: StateFlow<Set<String>> = _librarySongIds.asStateFlow()
+
     private val _trackCredits = MutableStateFlow<List<com.gratia.music.data.repository.ContributorInfo>>(emptyList())
     val trackCredits: StateFlow<List<com.gratia.music.data.repository.ContributorInfo>> = _trackCredits.asStateFlow()
 
+    private val _trackCreditSources = MutableStateFlow<List<String>>(emptyList())
+    val trackCreditSources: StateFlow<List<String>> = _trackCreditSources.asStateFlow()
+
     private var artistObserverJob: kotlinx.coroutines.Job? = null
+    private val pendingRemovalJobs = mutableMapOf<String, kotlinx.coroutines.Job>()
 
     init {
         viewModelScope.launch {
@@ -106,76 +112,59 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 _favoriteSongIds.value = favs.map { it.id }.toSet()
             }
         }
+        viewModelScope.launch {
+            GratiaApp.instance.allSongsState.collectLatest { songs ->
+                _librarySongIds.value = songs.mapTo(HashSet()) { it.id }
+            }
+        }
         
         viewModelScope.launch {
             currentSong.collectLatest { song ->
                 artistObserverJob?.cancel()
                 if (song != null) {
-                    _artistInfos.value = emptyMap() // Clear old ones
-                    _trackCredits.value = emptyList() // Clear old credits
+                    _trackCredits.value = emptyList()
+                    _trackCreditSources.value = emptyList()
 
-                    val artists = com.gratia.music.utils.ArtistParser.parseArtists(song.artist).ifEmpty { listOf(song.artist) }
-                    val infoMap = LinkedHashMap<String, com.gratia.music.data.repository.ArtistInfo?>()
-                    artists.forEach { artistName ->
-                        infoMap[artistName] = null
+                    val bundle = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        com.gratia.music.data.repository.TrackCreditsRepository
+                            .resolveCredits(GratiaApp.instance, song)
                     }
-                    _artistInfos.value = LinkedHashMap(infoMap)
+                    if (currentSong.value?.id != song.id) return@collectLatest
+                    _trackCredits.value = bundle.contributors
+                    _trackCreditSources.value = bundle.sources
 
-                    // Fetch base API info
-                    val contributors = com.gratia.music.data.repository.ArtistInfoRepository.getTrackContributors(song.title, song.artist)
-                    _trackCredits.value = contributors
-
-                    artists.forEach { artistName ->
-                        val info = com.gratia.music.data.repository.ArtistInfoRepository.getArtistInfo(artistName)
-                        infoMap[artistName] = info
-                        _artistInfos.value = LinkedHashMap(infoMap) 
-                    }
-
-                    // Reactively observe local ArtistEntity for custom image overrides
-                    artistObserverJob = viewModelScope.launch {
-                        val artistDao = GratiaApp.instance.database.artistDao()
-                        artists.forEach { artistName ->
-                            launch {
-                                artistDao.getArtistByNameFlow(artistName).collectLatest { entity ->
-                                    if (entity != null) {
-                                        // Update ArtistInfos
-                                        val currentInfo = infoMap[artistName]
-                                        val overriddenImageUrl = entity.localPicturePath ?: entity.pictureUrl ?: currentInfo?.pictureUrl
-                                        
-                                        if (currentInfo != null) {
-                                            infoMap[artistName] = currentInfo.copy(pictureUrl = overriddenImageUrl)
-                                            _artistInfos.value = LinkedHashMap(infoMap)
-                                        } else {
-                                            // Fallback if API failed but we have local data
-                                            infoMap[artistName] = com.gratia.music.data.repository.ArtistInfo(
-                                                name = artistName,
-                                                pictureUrl = overriddenImageUrl,
-                                                // No metric here — the lookup failed and
-                                                // nothing is invented (artist spec 3/37).
-                                                fanCount = null,
-                                                isVerified = false,
-                                                biography = null
-                                            )
-                                            _artistInfos.value = LinkedHashMap(infoMap)
-                                        }
-
-                                        // Update Credits
-                                        val updatedCredits = _trackCredits.value.map { credit ->
-                                            if (credit.name.equals(artistName, ignoreCase = true)) {
-                                                credit.copy(pictureUrl = overriddenImageUrl)
-                                            } else {
-                                                credit
+                    val artists = com.gratia.music.utils.ArtistParser.parseArtists(song)
+                    val namesToObserve = (artists + bundle.contributors.map { it.name })
+                        .filter { it.isNotBlank() && !com.gratia.music.utils.ArtistParser.isUnknownArtistName(it) }
+                        .distinct()
+                    if (namesToObserve.isNotEmpty()) {
+                        // Observe local ArtistEntity image overrides for credits portraits without altering roles.
+                        artistObserverJob = viewModelScope.launch {
+                            val artistDao = GratiaApp.instance.database.artistDao()
+                            namesToObserve.forEach { artistName ->
+                                launch {
+                                    artistDao.getArtistByNameFlow(artistName).collectLatest { entity ->
+                                        if (entity != null) {
+                                            val overriddenImageUrl = entity.localPicturePath ?: entity.pictureUrl
+                                            if (overriddenImageUrl != null) {
+                                                val updatedCredits = _trackCredits.value.map { credit ->
+                                                    if (credit.name.equals(artistName, ignoreCase = true)) {
+                                                        credit.copy(pictureUrl = overriddenImageUrl)
+                                                    } else {
+                                                        credit
+                                                    }
+                                                }
+                                                _trackCredits.value = updatedCredits
                                             }
                                         }
-                                        _trackCredits.value = updatedCredits
                                     }
                                 }
                             }
                         }
                     }
                 } else {
-                    _artistInfos.value = emptyMap()
                     _trackCredits.value = emptyList()
+                    _trackCreditSources.value = emptyList()
                 }
             }
         }
@@ -191,54 +180,20 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         }
-        
-        // Daily Mix tail: as the context runs low, generate the next batch and
-        // hand it to the player as marked suggestions.
-        //
-        // The old implementation called updateUpcomingQueue(q + more, currentIndex)
-        // — passing the FULL queue as the "upcoming" list. That API rebuilds the
-        // queue as queue[0..currentIndex) + argument, so every batch re-appended
-        // the context rows from the current position onward AND the previous
-        // batches, duplicating rows wholesale; and the additions entered with no
-        // tier marking, so a generated batch was indistinguishable from context
-        // (and shared the shelf's fate: the next removal/reorder rebuilt the
-        // whole thing). appendAutoplaySuggestions does none of that: it adds only
-        // new rows, marks them AUTOPLAY, and dedups against played/removed/queued.
-        viewModelScope.launch {
-            kotlinx.coroutines.flow.combine(currentSong, queue) { song, q -> Pair(song, q) }
-                .collectLatest { (song, q) ->
-                    if (song != null && isDailyMixActive && q.isNotEmpty()) {
-                        val currentIndex = q.indexOfFirst { it.id == song.id }
-                        if (currentIndex >= q.size - 3) {
-                            val allSongs = songRepository.getAllSongsOnce()
-                            // Candidates exclude the whole current queue — not
-                            // from the current index, so nothing already heard
-                            // this session comes back as a "new" suggestion.
-                            val excludeIds = q.map { it.id }.toSet()
-                            val moreSongs = GratiaApp.instance.recommendationManager.getDailyMix(
-                                allSongs, limit = 10, excludeIds = excludeIds
-                            )
-                            if (moreSongs.isNotEmpty()) {
-                                // Tier: AUTOPLAY. The context rows stay exactly
-                                // as they are; the queue screen keeps splitting
-                                // "Daily Mix" from "suggestions" correctly.
-                                playerManager.appendAutoplaySuggestions(moreSongs)
-                            }
-                        }
-                    }
-                }
-        }
-        
-        // Generate initial daily mix
-        viewModelScope.launch(Dispatchers.IO) {
-            val allSongs = songRepository.getAllSongsOnce()
-            _dailyMixSongs.value = GratiaApp.instance.recommendationManager.getDailyMix(allSongs, limit = 20)
-        }
     }
 
     fun refreshLyrics(force: Boolean = true) {
         if (force) {
             lyricsManager.refreshLyrics()
+        }
+    }
+
+    suspend fun refreshCurrentLyrics(): com.gratia.music.lyrics.LyricsManager.ExplicitRefreshResult =
+        lyricsManager.refreshLyricsExplicit()
+
+    fun addToLibrary(song: SongEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            songRepository.insertSongIfAbsent(song)
         }
     }
 
@@ -284,17 +239,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         song: SongEntity,
         songQueue: List<SongEntity>,
         origin: PlaybackOrigin = PlaybackOrigin.UNKNOWN,
+        contextTitle: String? = null,
     ) {
-        isDailyMixActive = false // Reset daily mix state for normal playback
-        playerManager.playSong(song, songQueue, origin = origin)
-    }
-
-    fun playDailyMix(song: SongEntity, mixQueue: List<SongEntity>, origin: PlaybackOrigin = PlaybackOrigin.HOME) {
-        isDailyMixActive = true
-        playerManager.playSong(song, mixQueue, origin = origin)
+        playerManager.playSong(song, songQueue, origin = origin, contextTitle = contextTitle)
     }
 
     fun togglePlay() = playerManager.togglePlay()
+    fun cancelLoadingPlayback(songId: String? = null) = playerManager.cancelLoadingPlayback(songId)
     fun pause() = playerManager.pause()
     fun resume() = playerManager.resume()
     fun seekTo(positionMs: Long) = playerManager.seekTo(positionMs)
@@ -394,6 +345,26 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     // ── Downloads ────────────────────────────────────────────────────────
 
     val downloadStates = GratiaApp.instance.downloadStateHolder.states
+    val downloadBatchSummary = GratiaApp.instance.downloadStateHolder.batchSummary
+    val downloadManagerItems = GratiaApp.instance.downloadStateHolder.managerItems
+
+    fun retryDownloadByKey(key: String) =
+        GratiaApp.instance.downloadManager.retryDownload(key)
+
+    fun cancelDownloadByKey(key: String) =
+        GratiaApp.instance.downloadManager.cancelDownload(key)
+
+    fun cancelAllActiveDownloads() =
+        GratiaApp.instance.downloadManager.cancelAllActiveDownloads()
+
+    fun retryAllFailedDownloads() =
+        GratiaApp.instance.downloadManager.retryAllFailedDownloads()
+
+    fun clearFinishedDownloads() =
+        GratiaApp.instance.downloadManager.clearFinishedDownloads()
+
+    fun acknowledgeFinishedDownloads() =
+        GratiaApp.instance.downloadManager.acknowledgeFinishedDownloads()
 
     /** The download state of [song], from the stable recording key. */
     fun downloadStateFor(song: SongEntity): com.gratia.music.download.DownloadState {
@@ -408,18 +379,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun downloadSong(song: SongEntity) {
         if (!canDownload(song)) return
-        // Persist the row BEFORE the download starts. The worker looks the
-        // track up in Room by id, and a song straight from Search or a remote
-        // shelf exists only in memory — that lookup failed, the worker bailed
-        // with "Track not found", and the tap did nothing. Liking was the only
-        // path that ever inserted a remote row, which is why downloads
-        // appeared to work for liked music and for nothing else.
-        if (song.storageProvider != "local") {
-            viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                songRepository.insertSong(song)
-            }
-        }
-        GratiaApp.instance.downloadManager.enqueueDownload(song.downloadKey())
+        val key = song.downloadKey()
+        // Delegate immediately to DownloadManager so UI transitions to Resolving synchronously
+        // without racing or short-circuiting the async Room insert + WorkManager enqueue.
+        GratiaApp.instance.downloadManager.enqueueDownload(key, song)
+    }
+
+    fun cancelDownload(song: SongEntity) {
+        if (!song.hasRemoteIdentity()) return
+        GratiaApp.instance.downloadManager.cancelDownload(song.downloadKey())
     }
 
     fun removeDownload(song: SongEntity) {
@@ -467,23 +435,25 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
     }
-    fun deleteSong(song: SongEntity, onUndoExpired: () -> Unit) {
-        viewModelScope.launch {
-            if (currentSong.value?.id == song.id) {
+    fun deleteSong(song: SongEntity, onUndoExpired: () -> Unit = {}) {
+        pendingRemovalJobs[song.id]?.cancel()
+        val job = viewModelScope.launch {
+            if (currentSong.value?.id == song.id && playerManager.queue.value.size > 1) {
                 playerManager.nextSong()
             }
-            // Now remove from queue since it's no longer the current song
+            // Remove from queue & DB library record only; never blindly unlink external device files.
             playerManager.removeFromQueue(song.id)
-            // Delete from DB (temporarily)
             songRepository.deleteSong(song)
-            
-            // Allow caller to show snackbar, and on expiry delete from storage
-            kotlinx.coroutines.delay(4000) // Snackbar duration
+
+            kotlinx.coroutines.delay(4000)
+            pendingRemovalJobs.remove(song.id)
             onUndoExpired()
         }
+        pendingRemovalJobs[song.id] = job
     }
 
     fun restoreSong(song: SongEntity) {
+        pendingRemovalJobs.remove(song.id)?.cancel()
         viewModelScope.launch {
             songRepository.insertSong(song)
         }

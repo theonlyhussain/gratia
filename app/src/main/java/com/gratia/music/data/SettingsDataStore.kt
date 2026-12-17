@@ -23,6 +23,32 @@ enum class ThemeOption(val value: String) {
     }
 }
 
+/** Background visual treatment used by the expanded player. */
+enum class PlayerTheme(val value: String) {
+    SIMPLE("simple"),
+    DEFAULT("default"),
+    LEGACY("legacy");
+
+    companion object {
+        fun fromValue(value: String?): PlayerTheme =
+            entries.find { it.value.equals(value, ignoreCase = true) } ?: SIMPLE
+    }
+}
+
+enum class AutoPlayPreference {
+    UNSET,
+    ENABLED,
+    DISABLED;
+
+    companion object {
+        fun fromString(value: String?): AutoPlayPreference = when (value) {
+            "ENABLED" -> ENABLED
+            "DISABLED" -> DISABLED
+            else -> UNSET
+        }
+    }
+}
+
 
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "gratia_settings")
@@ -153,53 +179,167 @@ class SettingsDataStore(private val context: Context) {
     }
 
     /**
-     * The AutoPlay default, persisted (spec 16/93).
-     *
-     * ON by default for remote playback: the Infinity button is not something
-     * the listener should have to re-enable every session. The queue's pill
-     * controls the current session; this is what a new session starts from.
-     * Local-only playback never applies it — a local collection is not to be
-     * silently replaced by remote radio.
+     * The AutoPlay preference, persisted.
+     * UNSET: Uses intended default (enabled for remote single-track, disabled for local/collections)
+     * ENABLED: Explicitly enabled by the user
+     * DISABLED: Explicitly disabled by the user
      */
     private val AUTOPLAY_DEFAULT_KEY = androidx.datastore.preferences.core.booleanPreferencesKey("autoplay_default_enabled")
+    private val AUTOPLAY_PREFERENCE_KEY = androidx.datastore.preferences.core.stringPreferencesKey("autoplay_user_preference")
 
     val autoplayDefaultFlow: Flow<Boolean> = context.dataStore.data
         .map { preferences ->
-            preferences[AUTOPLAY_DEFAULT_KEY] ?: true
+            when (preferences[AUTOPLAY_PREFERENCE_KEY]) {
+                "ENABLED" -> true
+                "DISABLED" -> false
+                else -> preferences[AUTOPLAY_DEFAULT_KEY] ?: true
+            }
+        }
+
+    val autoplayPreferenceFlow: Flow<AutoPlayPreference> = context.dataStore.data
+        .map { preferences ->
+            AutoPlayPreference.fromString(preferences[AUTOPLAY_PREFERENCE_KEY])
         }
 
     suspend fun setAutoplayDefault(enabled: Boolean) {
+        setAutoplayPreference(if (enabled) AutoPlayPreference.ENABLED else AutoPlayPreference.DISABLED)
+    }
+
+    suspend fun setAutoplayPreference(preference: AutoPlayPreference) {
         context.dataStore.edit { preferences ->
-            preferences[AUTOPLAY_DEFAULT_KEY] = enabled
+            preferences[AUTOPLAY_PREFERENCE_KEY] = preference.name
+            if (preference == AutoPlayPreference.ENABLED) {
+                preferences[AUTOPLAY_DEFAULT_KEY] = true
+            } else if (preference == AutoPlayPreference.DISABLED) {
+                preferences[AUTOPLAY_DEFAULT_KEY] = false
+            }
         }
     }
 
     private val SEARCH_HISTORY_KEY = stringSetPreferencesKey("search_history")
+    private val SEARCH_HISTORY_ENTRIES_KEY = stringPreferencesKey("search_history_entries")
+
+    @kotlinx.serialization.Serializable
+    enum class SearchHistoryKind { QUERY, SONG, ALBUM, ARTIST }
+
+    @kotlinx.serialization.Serializable
+    data class SearchHistoryEntry(
+        val kind: SearchHistoryKind,
+        val key: String,
+        val title: String,
+        val subtitle: String? = null,
+        val artworkUrl: String? = null,
+        val song: com.gratia.music.data.model.SongEntity? = null,
+        val browseId: String? = null,
+        val timestampMs: Long = System.currentTimeMillis(),
+    )
 
     val searchHistoryFlow: Flow<Set<String>> = context.dataStore.data
         .map { preferences ->
             preferences[SEARCH_HISTORY_KEY] ?: emptySet()
         }
 
-    suspend fun addSearchHistory(query: String) {
+    val searchHistoryEntriesFlow: Flow<List<SearchHistoryEntry>> = context.dataStore.data
+        .map { preferences ->
+            val raw = preferences[SEARCH_HISTORY_ENTRIES_KEY]
+            val parsed = if (!raw.isNullOrBlank()) {
+                runCatching {
+                    searchHistoryJson.decodeFromString<List<SearchHistoryEntry>>(raw)
+                }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+            if (parsed.isNotEmpty()) {
+                parsed.distinctBy { it.key }
+            } else {
+                // Migrate legacy query-only set seamlessly without discarding history.
+                (preferences[SEARCH_HISTORY_KEY] ?: emptySet())
+                    .reversed()
+                    .map { q ->
+                        SearchHistoryEntry(
+                            kind = SearchHistoryKind.QUERY,
+                            key = "query:${q.trim().lowercase()}",
+                            title = q,
+                        )
+                    }
+                    .distinctBy { it.key }
+            }
+        }
+
+    suspend fun addSearchHistoryEntry(entry: SearchHistoryEntry) {
+        val normalizedKey = entry.key.trim()
+        if (normalizedKey.isBlank() || entry.title.isBlank()) return
         context.dataStore.edit { preferences ->
-            val current = preferences[SEARCH_HISTORY_KEY] ?: emptySet()
-            // Keep up to 10 recent searches
-            val updated = (setOf(query) + current).take(10).toSet()
-            preferences[SEARCH_HISTORY_KEY] = updated
+            val existingRaw = preferences[SEARCH_HISTORY_ENTRIES_KEY]
+            val existing = if (!existingRaw.isNullOrBlank()) {
+                runCatching {
+                    searchHistoryJson.decodeFromString<List<SearchHistoryEntry>>(existingRaw)
+                }.getOrDefault(emptyList())
+            } else {
+                (preferences[SEARCH_HISTORY_KEY] ?: emptySet()).reversed().map { q ->
+                    SearchHistoryEntry(
+                        kind = SearchHistoryKind.QUERY,
+                        key = "query:${q.trim().lowercase()}",
+                        title = q,
+                    )
+                }
+            }
+            val deduped = (listOf(entry.copy(timestampMs = System.currentTimeMillis())) +
+                existing.filterNot { it.key == normalizedKey })
+                .take(20)
+            preferences[SEARCH_HISTORY_ENTRIES_KEY] = searchHistoryJson.encodeToString(
+                kotlinx.serialization.builtins.ListSerializer(SearchHistoryEntry.serializer()),
+                deduped
+            )
         }
     }
 
-    suspend fun removeSearchHistory(query: String) {
+    suspend fun removeSearchHistoryEntry(key: String) {
         context.dataStore.edit { preferences ->
-            val current = preferences[SEARCH_HISTORY_KEY] ?: emptySet()
-            preferences[SEARCH_HISTORY_KEY] = current - query
+            val existingRaw = preferences[SEARCH_HISTORY_ENTRIES_KEY]
+            if (!existingRaw.isNullOrBlank()) {
+                val existing = runCatching {
+                    searchHistoryJson.decodeFromString<List<SearchHistoryEntry>>(existingRaw)
+                }.getOrDefault(emptyList())
+                val updated = existing.filterNot { it.key == key }
+                preferences[SEARCH_HISTORY_ENTRIES_KEY] = searchHistoryJson.encodeToString(
+                    kotlinx.serialization.builtins.ListSerializer(SearchHistoryEntry.serializer()),
+                    updated
+                )
+            }
+            val legacyTitle = key.removePrefix("query:")
+            val currentLegacy = preferences[SEARCH_HISTORY_KEY] ?: emptySet()
+            preferences[SEARCH_HISTORY_KEY] = currentLegacy.filterNot { it.equals(legacyTitle, ignoreCase = true) }.toSet()
         }
+    }
+
+    suspend fun addSearchHistory(query: String) {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return
+        addSearchHistoryEntry(
+            SearchHistoryEntry(
+                kind = SearchHistoryKind.QUERY,
+                key = "query:${trimmed.lowercase()}",
+                title = trimmed,
+            )
+        )
+    }
+
+    suspend fun removeSearchHistory(query: String) {
+        removeSearchHistoryEntry("query:${query.trim().lowercase()}")
     }
 
     suspend fun clearSearchHistory() {
         context.dataStore.edit { preferences ->
+            preferences.remove(SEARCH_HISTORY_ENTRIES_KEY)
             preferences[SEARCH_HISTORY_KEY] = emptySet()
+        }
+    }
+
+    private companion object {
+        private val searchHistoryJson = kotlinx.serialization.json.Json {
+            ignoreUnknownKeys = true
+            encodeDefaults = true
         }
     }
 
@@ -331,6 +471,21 @@ class SettingsDataStore(private val context: Context) {
         }
     }
 
+    // --- LyricsPlus community mirrors (enabled #5 word-synced fallback by default) ---
+    private val LYRICS_PLUS_ENABLED_KEY =
+        androidx.datastore.preferences.core.booleanPreferencesKey("lyrics_plus_enabled")
+
+    val lyricsPlusEnabledFlow: Flow<Boolean> = context.dataStore.data
+        .map { preferences ->
+            preferences[LYRICS_PLUS_ENABLED_KEY] ?: true
+        }
+
+    suspend fun setLyricsPlusEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[LYRICS_PLUS_ENABLED_KEY] = enabled
+        }
+    }
+
     // --- Lyrics Scroll Debug ---
     // Draws the auto-scroll's own view of the page over the lyrics: the band the
     // followed group is kept inside, the rows counted as being sung, and the move
@@ -347,6 +502,21 @@ class SettingsDataStore(private val context: Context) {
     suspend fun setLyricsScrollDebug(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[LYRICS_SCROLL_DEBUG_KEY] = enabled
+        }
+    }
+
+    // --- Media / Playback notification permission (Android 13+) ---
+    private val NOTIFICATION_PERMISSION_REQUESTED_KEY =
+        androidx.datastore.preferences.core.booleanPreferencesKey("notification_permission_requested")
+
+    val notificationPermissionRequestedFlow: Flow<Boolean> = context.dataStore.data
+        .map { preferences ->
+            preferences[NOTIFICATION_PERMISSION_REQUESTED_KEY] ?: false
+        }
+
+    suspend fun setNotificationPermissionRequested(requested: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[NOTIFICATION_PERMISSION_REQUESTED_KEY] = requested
         }
     }
 
@@ -467,7 +637,7 @@ class SettingsDataStore(private val context: Context) {
         resolved: Map<String, CachedCategoryArtwork>,
         liveCategoryIds: Set<String>? = null,
     ) {
-        if (resolved.isEmpty()) return
+        if (resolved.isEmpty() && liveCategoryIds == null) return
         context.dataStore.edit { preferences ->
             val existing = (preferences[CATEGORY_ARTWORK_KEY] ?: emptySet()).mapNotNull { entry ->
                 val parts = entry.split('\t')
@@ -482,6 +652,90 @@ class SettingsDataStore(private val context: Context) {
                 existing.keys.retainAll(liveCategoryIds)
             }
             preferences[CATEGORY_ARTWORK_KEY] = existing.values.toSet()
+        }
+    }
+
+    // --- Explore categories taxonomy disk cache -----------------------------
+
+    private val EXPLORE_CATEGORIES_KEY = stringPreferencesKey("explore_categories_json_v1")
+    private val EXPLORE_CATEGORIES_FETCHED_AT_KEY = stringPreferencesKey("explore_categories_fetched_at")
+
+    data class CachedExploreTaxonomy(
+        val categories: List<com.gratia.music.provider.BrowseCategory>,
+        val fetchedAtMs: Long,
+    )
+
+    val exploreTaxonomyFlow: Flow<CachedExploreTaxonomy?> = context.dataStore.data
+        .map { preferences ->
+            val rawJson = preferences[EXPLORE_CATEGORIES_KEY] ?: return@map null
+            val fetchedAt = preferences[EXPLORE_CATEGORIES_FETCHED_AT_KEY]?.toLongOrNull() ?: 0L
+            runCatching {
+                val arr = org.json.JSONArray(rawJson)
+                val items = buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val id = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
+                        val title = obj.optString("title").takeIf { it.isNotBlank() } ?: continue
+                        val browseId = obj.optString("browseId").takeIf { it.isNotBlank() } ?: continue
+                        val params = obj.optString("params").takeIf { it.isNotBlank() }
+                        val thumb = obj.optString("thumb").takeIf { it.isNotBlank() }
+                        add(com.gratia.music.provider.BrowseCategory(id, title, browseId, params, thumb))
+                    }
+                }
+                if (items.isEmpty()) null else CachedExploreTaxonomy(items, fetchedAt)
+            }.getOrNull()
+        }
+
+    suspend fun saveExploreTaxonomy(
+        categories: List<com.gratia.music.provider.BrowseCategory>,
+        fetchedAtMs: Long = System.currentTimeMillis(),
+    ) {
+        if (categories.isEmpty()) return
+        val arr = org.json.JSONArray()
+        categories.forEach { cat ->
+            val obj = org.json.JSONObject().apply {
+                put("id", cat.id)
+                put("title", cat.title)
+                put("browseId", cat.browseId)
+                cat.params?.let { put("params", it) }
+                cat.thumbnailUrl?.let { put("thumb", it) }
+            }
+            arr.put(obj)
+        }
+        context.dataStore.edit { preferences ->
+            preferences[EXPLORE_CATEGORIES_KEY] = arr.toString()
+            preferences[EXPLORE_CATEGORIES_FETCHED_AT_KEY] = fetchedAtMs.toString()
+        }
+    }
+
+    // --- Liquid Glass appearance preference (Android 12+, default disabled) ---
+
+    private val LIQUID_GLASS_ENABLED_KEY =
+        androidx.datastore.preferences.core.booleanPreferencesKey("liquid_glass_enabled")
+
+    val liquidGlassEnabledFlow: Flow<Boolean> = context.dataStore.data
+        .map { preferences ->
+            preferences[LIQUID_GLASS_ENABLED_KEY] ?: false
+        }
+
+    suspend fun setLiquidGlassEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[LIQUID_GLASS_ENABLED_KEY] = enabled
+        }
+    }
+
+    // --- Expanded player background theme ---
+
+    private val PLAYER_THEME_KEY = stringPreferencesKey("player_theme")
+
+    val playerThemeFlow: Flow<PlayerTheme> = context.dataStore.data
+        .map { preferences ->
+            PlayerTheme.fromValue(preferences[PLAYER_THEME_KEY])
+        }
+
+    suspend fun setPlayerTheme(theme: PlayerTheme) {
+        context.dataStore.edit { preferences ->
+            preferences[PLAYER_THEME_KEY] = theme.value
         }
     }
 }

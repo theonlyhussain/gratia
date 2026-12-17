@@ -28,15 +28,6 @@ enum class PlaybackOrigin(
     ALBUM("Album"),
     PLAYLIST("Playlist"),
 
-    /**
-     * The Daily Mix collection, as a context of its own. The queue header must
-     * say "Playing from Daily Mix" — the mix is a collection the listener
-     * chose, not a Home shelf they happened to tap a card on, and folding it
-     * into HOME is what let the queue describe a mix session as library
-     * playback.
-     */
-    DAILY_MIX("Daily Mix"),
-
     LIBRARY("Your Library"),
     LOCAL_MUSIC("Local Music"),
     DOWNLOADS("Downloads"),
@@ -64,3 +55,24 @@ enum class PlaybackOrigin(
  */
 fun playbackContextLabel(origin: PlaybackOrigin?): String? =
     (origin ?: PlaybackOrigin.UNKNOWN).label
+
+/**
+ * Formats full provenance context using explicit contextTitle (e.g., Album title,
+ * Playlist title, Artist name) or active queue tier when available.
+ */
+fun formatPlaybackProvenance(
+    origin: PlaybackOrigin?,
+    contextTitle: String?,
+    currentTier: QueueTier? = null
+): String? {
+    if (currentTier == QueueTier.AUTOPLAY || origin == PlaybackOrigin.AUTOPLAY) {
+        return "AutoPlay"
+    }
+    if (currentTier == QueueTier.USER_QUEUE) {
+        return "your queue"
+    }
+    if (!contextTitle.isNullOrBlank()) {
+        return contextTitle
+    }
+    return origin?.label
+}

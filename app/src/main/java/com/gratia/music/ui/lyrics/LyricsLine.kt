@@ -131,15 +131,16 @@ internal fun LyricsLine(
         label = "LineAlpha"
     )
 
-    // Blur follows the same ladder, but only where it can be drawn at all and
-    // only for the rows genuinely out of focus: the playing line is never
-    // blurred, and neither are the two rows around it or a page being read by
-    // hand.
+    // Smooth real blur for inactive lines; active line stays completely crisp (0.dp).
+    val targetBlur = lyricBlurRadiusForRow(
+        isActiveLine = isActiveLine,
+        focusDistance = focusDistance,
+        isBrowsing = isBrowsing,
+        reduceAnimation = reduceAnimation,
+        blurUnfocused = blurUnfocused,
+    )
     val blurRadius by animateDpAsState(
-        targetValue = when {
-            !CAN_BLUR || reduceAnimation || isBrowsing || isActiveLine || !blurUnfocused -> 0.dp
-            else -> LINE_FALLOFF_BLUR[step]
-        },
+        targetValue = targetBlur,
         animationSpec = if (reduceAnimation) snap() else tween(LYRIC_SETTLE_MS, easing = LYRIC_EASING),
         label = "LineBlur"
     )
@@ -166,28 +167,24 @@ internal fun LyricsLine(
         textAlign = textAlign
     )
 
-    // The lead line and its transient overlays share a box. The overlays are
-    // drawn inside it rather than as rows, so they change nothing's height
-    // (spec 19).
-    Box(modifier = Modifier.fillMaxWidth()) {
+    // Everything in one focus Column so secondary vocals and translations
+    // inherit focus alpha, scale, and blur uniformly and never overlap lead text.
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .graphicsLayer {
-                // Scaled about the centre: the line is centred text, so the
-                // centre is the edge that must stay put across the handover —
-                // a left-anchored scale would slide every resting row a couple
-                // of pixels left of the one being sung, and the column of
-                // centred lines would look misaligned row to row. The sweep
-                // cannot be disturbed by this: it is measured in text
-                // coordinates inside the layer, and the whole layer scales as
-                // one.
                 this.alpha = alpha
                 this.scaleX = scale
                 this.scaleY = scale
                 this.transformOrigin = TransformOrigin(0.5f, 0.5f)
             }
-            .blur(blurRadius, BlurredEdgeTreatment.Unbounded)
+            .then(
+                if (blurRadius > 0.dp) {
+                    Modifier.blur(blurRadius, BlurredEdgeTreatment.Unbounded)
+                } else {
+                    Modifier
+                }
+            )
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -200,23 +197,10 @@ internal fun LyricsLine(
                 line = line,
                 clock = clock,
                 style = style,
-                // The unsung words of the line being *sung* are held back so the
-                // sweep has somewhere to arrive from. A row that is not being
-                // sung yet is not halfway through anything, so it draws whole
-                // and lets the focus falloff be the only thing dimming it —
-                // otherwise an upcoming line carried the sweep's own dimming
-                // *and* the falloff's, and came out at a fraction of the
-                // brightness of an equivalent line-synced row.
                 dimAlpha = if (isActiveLine) UNSUNG_ALPHA else 1f,
                 textAlign = textAlign
             )
         } else {
-            // Full width so [TextAlign] is measured against the row, not
-            // against the text's own widest line: a short line shrink-wrapped
-            // to its own width would sit at the left edge while a wrapped one
-            // centred inside a wider box, and rows of the same song would
-            // never line up. Wrapping is unchanged either way — the text is
-            // always laid out against the row's full width.
             Text(
                 text = line.text,
                 style = style,
@@ -226,10 +210,22 @@ internal fun LyricsLine(
             )
         }
 
-        // Romanization and translation arrive after the line is already on
-        // screen — a translation is fetched while the song plays, a romanization
-        // is toggled on. Both swap the text under the words the reader is
-        // already looking at, so they dissolve rather than cutting.
+        // Timed backing / bracketed vocal sits cleanly in its own dedicated slot
+        // below the primary line so it shares blur/alpha without colliding with text.
+        val backing = line.background
+        if (backing != null && backing.text.isNotBlank()) {
+            TransientLyricOverlay(
+                line = backing,
+                clock = clock,
+                style = style,
+                reduceAnimation = reduceAnimation,
+                textAlign = textAlign,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+            )
+        }
+
         val subLines = remember(line.romanization, line.translation) {
             SubLines.of(line.romanization, line.translation)
         }
@@ -248,24 +244,6 @@ internal fun LyricsLine(
             ) { rendered ->
                 SubLinesBlock(rendered, textAlign)
             }
-        }
-    }
-
-        // The answering vocal, as a transient overlay rather than a second row.
-        // It appears only inside its own timing window, highlights across its
-        // own words, and gets out of the way (spec 2/8/22). Drawn inside the
-        // lead line's box — over the padding at its foot — so it adds no height,
-        // no list item and no scroll, and steals no gestures (spec 10/19/20).
-        val backing = line.background
-        if (backing != null && backing.text.isNotBlank()) {
-            TransientLyricOverlay(
-                line = backing,
-                clock = clock,
-                style = style,
-                reduceAnimation = reduceAnimation,
-                textAlign = textAlign,
-                modifier = Modifier.matchParentSize(),
-            )
         }
     }
 }

@@ -14,6 +14,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import com.gratia.music.ui.glass.GlassPreset
+import com.gratia.music.ui.glass.LocalLiquidGlassState
+import com.gratia.music.ui.glass.liquidGlassChrome
 import com.gratia.music.ui.theme.GratiaTheme
 
 /**
@@ -29,12 +32,24 @@ fun GratiaButton(
     contentDescription: String? = null,
     backgroundColor: Color = GratiaTheme.colors.surfaceHover,
     contentColor: Color = GratiaTheme.colors.textPrimary,
-    contentPadding: PaddingValues = PaddingValues(horizontal = GratiaTheme.spacing.mediumLarge, vertical = GratiaTheme.spacing.mediumSmall)
+    contentPadding: PaddingValues = PaddingValues(horizontal = GratiaTheme.spacing.mediumLarge, vertical = GratiaTheme.spacing.mediumSmall),
+    useLiquidGlass: Boolean = false,
+    glassPreset: GlassPreset = GlassPreset.PANEL_CARD,
 ) {
-    Box(
-        modifier = modifier
+    val glassActive = useLiquidGlass && LocalLiquidGlassState.current.isActive
+    val bgModifier = if (glassActive) {
+        modifier.liquidGlassChrome(
+            shape = GratiaTheme.shapes.small,
+            preset = glassPreset,
+        )
+    } else {
+        modifier
             .clip(GratiaTheme.shapes.small)
             .background(backgroundColor)
+    }
+
+    Box(
+        modifier = bgModifier
             .clickableWithScale(onClick = onClick)
             .padding(contentPadding),
         contentAlignment = Alignment.Center

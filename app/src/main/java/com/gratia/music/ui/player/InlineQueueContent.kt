@@ -48,9 +48,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gratia.music.data.model.SongEntity
 import com.gratia.music.player.PlayerViewModel
+import com.gratia.music.player.QueueTier
 import com.gratia.music.player.RepeatMode
+import com.gratia.music.player.formatPlaybackProvenance
 import com.gratia.music.player.playbackContextLabel
 import com.gratia.music.ui.components.CoverArtImage
+import com.gratia.music.ui.components.QueueControlRow
 import com.gratia.music.ui.components.bounceClick
 import com.gratia.music.ui.theme.GratiaTheme
 import com.gratia.music.ui.theme.Inter
@@ -82,7 +85,8 @@ fun InlineQueueContent(
     playerViewModel: PlayerViewModel,
     listState: LazyListState = rememberLazyListState(),
     modifier: Modifier = Modifier,
-    onInteraction: () -> Unit = {}
+    onInteraction: () -> Unit = {},
+    allowTopOverscrollHandoff: Boolean = false
 ) {
     val currentSong by playerViewModel.currentSong.collectAsState()
     val queue by playerViewModel.queue.collectAsState()
@@ -94,11 +98,19 @@ fun InlineQueueContent(
     val autoplayEnabled by playerViewModel.autoplayEnabled.collectAsState()
     val autoplayStatus by playerViewModel.autoplayStatus.collectAsState()
     val playbackOrigin by playerViewModel.playbackOrigin.collectAsState()
+    val playbackContextTitle by playerViewModel.playbackContextTitle.collectAsState()
+    val queueEntries by playerViewModel.queueEntries.collectAsState()
 
     var showClearHistoryDialog by remember { mutableStateOf(false) }
 
     val current = currentSong
     val upcomingStartIndex = if (currentQueueIndex in queue.indices) currentQueueIndex + 1 else 0
+
+    val currentTier = remember(queueEntries, currentQueueIndex) {
+        if (currentQueueIndex in queueEntries.indices) {
+            queueEntries[currentQueueIndex].tier
+        } else null
+    }
 
     // The queue's tiers, split the way they are presented: what the listener
     // queued by hand first, then what the radio generated (spec 13/68). The id
@@ -112,8 +124,14 @@ fun InlineQueueContent(
         )
     }
 
-    // Use a wrapper to provide stable, unique keys for ReorderableItem
-    var upcomingLocal by remember { mutableStateOf(emptyList<StableQueueItem>()) }
+    // Seed synchronously so Queue items render on Frame 1 without waiting an extra LaunchedEffect pass.
+    var upcomingLocal by remember {
+        mutableStateOf(
+            userUpcoming.mapIndexed { i, song ->
+                StableQueueItem("${song.id}_${System.identityHashCode(song)}_$i", song)
+            }
+        )
+    }
 
     val reorderableState = rememberReorderableLazyListState(
         listState = listState,
@@ -147,6 +165,7 @@ fun InlineQueueContent(
     // never reaches this connection.
     IosBounce(
         state = listState,
+        allowTopOverscrollHandoff = allowTopOverscrollHandoff,
         modifier = modifier.fillMaxSize()
     ) {
     LazyColumn(
@@ -160,41 +179,28 @@ fun InlineQueueContent(
             Column {
                 Spacer(Modifier.height(GratiaTheme.spacing.base))
 
-                // --- Shuffle / Repeat / Autoplay pill buttons ---
-                Row(
+                // --- Unified Shuffle / Repeat / AutoPlay row ---
+                QueueControlRow(
+                    shuffleEnabled = shuffleEnabled,
+                    onToggleShuffle = {
+                        onInteraction()
+                        playerViewModel.toggleShuffle()
+                    },
+                    repeatMode = repeatMode,
+                    onCycleRepeat = {
+                        onInteraction()
+                        playerViewModel.cycleRepeatMode()
+                    },
+                    autoplayEnabled = autoplayEnabled,
+                    onToggleAutoplay = {
+                        onInteraction()
+                        Log.d("InlineQueueContent", "AUTOPLAY_TOGGLE tapped -> ${!autoplayEnabled}")
+                        playerViewModel.toggleAutoplay()
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 24.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    AnimatedShufflePill(
-                        isActive = shuffleEnabled,
-                        onClick = {
-                            onInteraction()
-                            playerViewModel.toggleShuffle()
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-
-                    AnimatedRepeatPill(
-                        repeatMode = repeatMode,
-                        onClick = {
-                            onInteraction()
-                            playerViewModel.cycleRepeatMode()
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-
-                    AnimatedAutoplayPill(
-                        isActive = autoplayEnabled,
-                        onClick = {
-                            onInteraction()
-                            Log.d("InlineQueueContent", "AUTOPLAY_TOGGLE tapped -> ${!autoplayEnabled}")
-                            playerViewModel.toggleAutoplay()
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
+                        .padding(horizontal = 24.dp)
+                )
 
                 // AutoPlay is a mode, not a row: when it is on, say so in the
                 // same words the feature is described with, so tapping the pill
@@ -221,12 +227,8 @@ fun InlineQueueContent(
                         color = Color.White,
                         modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp)
                     )
-                    // Where this session actually came from. The album name
-                    // was never the answer — for a remote track it is usually
-                    // absent, and the old fallback claimed "your library" for
-                    // a song chosen out of Search. When the origin is genuinely
-                    // unknown the line is omitted rather than guessed at.
-                    playbackContextLabel(playbackOrigin)?.let { context ->
+                    val context = formatPlaybackProvenance(playbackOrigin, playbackContextTitle, currentTier)
+                    if (context != null) {
                         Text(
                             "Playing from $context",
                             fontFamily = Inter,
@@ -591,7 +593,7 @@ fun InlineQueueContent(
                     color = GratiaTheme.colors.textSecondary
                 )
             },
-            containerColor = GratiaTheme.colors.surface,
+            containerColor = com.gratia.music.ui.glass.LiquidGlassOverlayContainerColor(GratiaTheme.colors.surface),
             confirmButton = {
                 TextButton(onClick = {
                     playerViewModel.clearHistory()
@@ -635,6 +637,8 @@ private fun InlineQueueRow(
     ) {
         CoverArtImage(
             coverArtPath = song.coverArtPath,
+            fallbackUrl = song.artworkUrl,
+            coverSource = song.coverSource,
             title = song.title,
             artist = song.artist,
             size = 48.dp,

@@ -40,7 +40,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
-import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
 import com.gratia.music.ui.theme.ArtworkPalette
 import com.gratia.music.ui.theme.Inter
 import com.gratia.music.ui.theme.SpaceGrotesk
@@ -118,22 +118,29 @@ fun DetailHeroArtwork(
     palette: ArtworkPalette,
     modifier: Modifier = Modifier,
     artPx: Int = LARGE_ARTWORK_PX,
+    fallbackUrl: String? = null,
+    placeholderInitial: String? = null,
 ) {
-    val request = rememberArtworkRequest(artworkUrl, artPx, crossfadeMs = 400)
+    val request = rememberArtworkRequest(artworkUrl, artPx, crossfadeMs = 400, fallbackUrl = fallbackUrl)
 
     Box(modifier.clipToBounds()) {
         if (request != null) {
-            AsyncImage(
+            SubcomposeAsyncImage(
                 model = request,
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
+                loading = {
+                    DetailHeroPlaceholder(palette, placeholderInitial, Modifier.matchParentSize())
+                },
+                error = {
+                    DetailHeroPlaceholder(palette, placeholderInitial, Modifier.matchParentSize())
+                },
                 modifier = Modifier.matchParentSize(),
             )
         } else {
-            // No sleeve yet: the page's own elevated colour, never a simulated
-            // cover. The dissolve below still runs, so the surface reads as the
-            // page rather than as a missing image (spec 45/46).
-            Box(Modifier.matchParentSize().background(palette.elevated))
+            // No sleeve yet: the page's own elevated colour + optional monogram, never a
+            // blank black box or an unrelated album cover (spec 45/46).
+            DetailHeroPlaceholder(palette, placeholderInitial, Modifier.matchParentSize())
         }
 
         // A short, faint scrim under the back arrow, in the page's own tint
@@ -169,6 +176,33 @@ fun DetailHeroArtwork(
                     ),
                 ),
         )
+    }
+}
+
+@Composable
+private fun DetailHeroPlaceholder(
+    palette: ArtworkPalette,
+    initial: String?,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier.background(
+            Brush.verticalGradient(
+                listOf(palette.elevated, palette.wash),
+            ),
+        ),
+        contentAlignment = Alignment.Center,
+    ) {
+        val trimmed = initial?.trim()?.take(1)?.uppercase().orEmpty()
+        if (trimmed.isNotEmpty()) {
+            Text(
+                text = trimmed,
+                fontFamily = SpaceGrotesk,
+                fontWeight = FontWeight.Bold,
+                fontSize = 84.sp,
+                color = palette.onBackground.copy(alpha = 0.16f),
+            )
+        }
     }
 }
 

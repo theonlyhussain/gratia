@@ -110,6 +110,12 @@ private fun LyricLine.enhancedBody(): String {
  * line's text is made of, and emitting only the background's runs would write a
  * line that is missing everything before the bracket.
  */
+internal fun runCatchingCompatToLrc(lines: List<LyricLine>): String? =
+    runCatching { lines.toLrc().takeIf { it.isNotBlank() } }.getOrNull()
+
+internal fun runCatchingCompatToEnhancedLrc(lines: List<LyricLine>): String? =
+    runCatching { lines.toEnhancedLrc().takeIf { it.isNotBlank() } }.getOrNull()
+
 private fun LyricLine.timedRuns(): List<LyricWord> {
     if (words.isEmpty()) return emptyList()
     val answer = background?.let { bg ->

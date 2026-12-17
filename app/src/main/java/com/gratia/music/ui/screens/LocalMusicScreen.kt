@@ -1,5 +1,8 @@
 package com.gratia.music.ui.screens
 
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -21,13 +24,18 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.gratia.music.data.model.MusicSource
 import com.gratia.music.data.model.SongEntity
 import com.gratia.music.data.model.isLocalTrack
+import com.gratia.music.data.scan.MediaStoreScanner
 import com.gratia.music.player.PlayerViewModel
 import com.gratia.music.player.PlaybackOrigin
 import com.gratia.music.ui.LocalBottomPadding
@@ -36,9 +44,11 @@ import com.gratia.music.ui.components.CoverArtImage
 import com.gratia.music.ui.components.EmptyStateView
 import com.gratia.music.ui.components.GratiaText
 import com.gratia.music.ui.components.SongRow
+import com.gratia.music.ui.onboarding.PermissionManager
 import com.gratia.music.ui.theme.GratiaTheme
 import com.gratia.music.ui.theme.Inter
 import com.gratia.music.ui.theme.SpaceGrotesk
+import kotlinx.coroutines.launch
 
 /**
  * A dedicated collection screen for the user's own files.
@@ -69,8 +79,38 @@ fun LocalMusicScreen(
     onNavigateToAlbum: (String) -> Unit = {},
     onNavigateToArtist: (String) -> Unit = {},
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val songRepo = remember { com.gratia.music.data.repository.SongRepository(com.gratia.music.GratiaApp.instance.database.songDao()) }
     val allSongs by songRepo.getAllSongs().collectAsState(initial = emptyList())
+    val audioPermission = remember { PermissionManager.localAudioPermission() }
+    var hasAudioPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, audioPermission) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var scanning by remember { mutableStateOf(false) }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        hasAudioPermission =
+            ContextCompat.checkSelfPermission(context, audioPermission) == PackageManager.PERMISSION_GRANTED
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasAudioPermission = granted
+        if (granted && !scanning) {
+            scope.launch {
+                scanning = true
+                try {
+                    MediaStoreScanner.scanLocalMusic(context, songRepo)
+                } finally {
+                    scanning = false
+                }
+            }
+        }
+    }
 
     // Local rows only, at the single point of entry to this screen.
     val localSongs = remember(allSongs) { allSongs.filter { it.isLocalTrack() } }
@@ -96,9 +136,16 @@ fun LocalMusicScreen(
     // Artists/Albums tab narrows those too — the three tabs stay the same
     // collection, seen three ways.
     val artists = remember(filteredSongs) {
-        filteredSongs
-            .flatMap { song -> com.gratia.music.utils.ArtistParser.parseArtists(song.artist).map { it to song } }
-            .groupBy({ it.first }, { it.second })
+        val grouped = linkedMapOf<String, Pair<String, MutableList<SongEntity>>>()
+        filteredSongs.forEach { song ->
+            com.gratia.music.utils.ArtistParser.parseArtists(song).forEach { name ->
+                val key = com.gratia.music.utils.ArtistParser.normalizeIdentity(name)
+                if (key.isNotEmpty()) {
+                    grouped.getOrPut(key) { name to mutableListOf() }.second.add(song)
+                }
+            }
+        }
+        grouped.values
             .map { (name, songs) -> LocalArtist(name, songs) }
             .sortedBy { it.name.lowercase() }
     }
@@ -224,8 +271,32 @@ fun LocalMusicScreen(
             localSongs.isEmpty() -> {
                 EmptyStateView(
                     icon = Icons.Default.Folder,
-                    headline = "No local music found",
-                    description = "Audio files already on this device will appear here."
+                    headline = if (!hasAudioPermission) "Allow Local Music Access" else "No local music found",
+                    description = if (!hasAudioPermission) {
+                        "Grant audio permission to find and play music files stored on this device."
+                    } else {
+                        "Audio files already on this device will appear here."
+                    },
+                    actionLabel = when {
+                        scanning -> "Scanning..."
+                        !hasAudioPermission -> "Allow & Scan"
+                        else -> "Scan Device"
+                    },
+                    onActionClick = {
+                        if (scanning) return@EmptyStateView
+                        if (!hasAudioPermission) {
+                            permissionLauncher.launch(audioPermission)
+                        } else {
+                            scope.launch {
+                                scanning = true
+                                try {
+                                    MediaStoreScanner.scanLocalMusic(context, songRepo)
+                                } finally {
+                                    scanning = false
+                                }
+                            }
+                        }
+                    }
                 )
             }
             tab == LocalMusicTab.SONGS && filteredSongs.isEmpty() -> {

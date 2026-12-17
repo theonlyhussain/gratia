@@ -25,6 +25,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import com.gratia.music.data.model.SongEntity
 import com.gratia.music.ui.components.SongRow
+import com.gratia.music.ui.components.showsTrackArtwork
 import com.gratia.music.ui.theme.GratiaTheme
 
 /**
@@ -48,7 +49,8 @@ fun SelectableSongRow(
     onPlay: () -> Unit,
     onLongPress: () -> Unit,
     onToggleSelection: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    showArtwork: Boolean = song.showsTrackArtwork(),
 ) {
     // Scale bounce on selection toggle
     val selectionScale by animateFloatAsState(
@@ -116,7 +118,7 @@ fun SelectableSongRow(
             song = song,
             index = index,
             isActive = isActive && !isSelectionMode,
-            isPlaying = isPlaying && !isSelectionMode,
+            isPlaying = isActive && isPlaying && !isSelectionMode,
             onClick = {
                 if (isSelectionMode) {
                     onToggleSelection()
@@ -129,6 +131,7 @@ fun SelectableSongRow(
                     onLongPress()
                 }
             },
+            showArtwork = showArtwork,
             modifier = Modifier.weight(1f)
         )
     }

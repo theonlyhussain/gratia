@@ -33,12 +33,16 @@ reference/
 .rhythm-reference/
 
 .kotlin/
+artifacts/
+output/
+outputs/
+__pycache__/
+*.py[cod]
 
-# Agent configuration
+# Agent and editor local context
 .agents/
+.freebuff/
 AGENTS.md
- 
-# AI Context
 brain.md
 skills-lock.json
 services/ytmusic/.venv/

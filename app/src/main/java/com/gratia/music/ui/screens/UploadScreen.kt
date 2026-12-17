@@ -231,17 +231,15 @@ fun UploadScreen(
                     audioFormat = metaMime?.let { detectFormat(it, fileName) }
                     audioBitrate = metaBitrate?.toIntOrNull()?.let { it / 1000 } // kbps
 
-                    // Extract embedded cover
-                    val embeddedCover = CoverArtManager.extractEmbeddedCover(context, uri)
-                    if (embeddedCover != null && coverArtPath == null) {
-                        val songId = existingSong?.id ?: UUID.randomUUID().toString()
-                        coverArtPath = CoverArtManager.saveCoverToInternal(context, songId, embeddedCover)
-                        coverSource = "embedded"
+                    // Extract embedded cover without lossy downscaling
+                    val embeddedBytes = CoverArtManager.extractEmbeddedCoverBytes(context, uri)
+                    if (embeddedBytes != null) {
                         hasEmbeddedCover = true
-                        embeddedCover.recycle()
-                    } else if (embeddedCover != null) {
-                        hasEmbeddedCover = true
-                        embeddedCover.recycle()
+                        if (coverArtPath == null) {
+                            val songId = existingSong?.id ?: UUID.randomUUID().toString()
+                            coverArtPath = CoverArtManager.saveRawCoverBytes(context, songId, embeddedBytes)
+                            coverSource = "embedded"
+                        }
                     }
 
                     retriever.release()

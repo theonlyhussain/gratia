@@ -27,7 +27,8 @@ class ListeningEventRepository(private val dao: ListeningEventDao) {
         eventType: String,
         listenedSeconds: Long = 0L,
         completed: Boolean = false,
-        skipped: Boolean = false
+        skipped: Boolean = false,
+        qualifiedPlay: Boolean = false,
     ) {
         withContext(Dispatchers.IO) {
             val event = ListeningEventEntity(
@@ -36,6 +37,7 @@ class ListeningEventRepository(private val dao: ListeningEventDao) {
                 listenedSeconds = listenedSeconds,
                 completed = completed,
                 skipped = skipped,
+                qualifiedPlay = qualifiedPlay,
                 source = song.musicSource.name,
                 title = song.title,
                 artist = song.artist,
@@ -62,8 +64,7 @@ class ListeningEventRepository(private val dao: ListeningEventDao) {
 
     suspend fun clearHistory() {
         withContext(Dispatchers.IO) {
-            dao.clearAllHistory()
-            com.gratia.music.GratiaApp.instance.database.songDao().clearAllStats()
+            com.gratia.music.GratiaApp.instance.database.clearListeningHistoryTransaction()
         }
     }
 }

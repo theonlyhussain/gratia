@@ -4,6 +4,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
@@ -11,12 +12,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.sp
 import com.gratia.music.lyrics.LyricLine
 import com.gratia.music.lyrics.TransientVocal
+import kotlin.math.roundToInt
 
 /**
  * The entrance/exit that every temporary lyric event shares.
@@ -103,21 +107,40 @@ internal fun TransientLyricOverlay(
         lineHeight = (style.lineHeight.value * (BACKING_LINE_HEIGHT / LYRIC_LINE_HEIGHT)).sp,
     )
     val alignment = when (textAlign) {
-        TextAlign.Center -> Alignment.BottomCenter
-        TextAlign.End -> Alignment.BottomEnd
-        else -> Alignment.BottomStart
+        TextAlign.Center -> Alignment.Center
+        TextAlign.End -> Alignment.CenterEnd
+        else -> Alignment.CenterStart
     }
 
-    Box(modifier, contentAlignment = alignment) {
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .layout { measurable, constraints ->
+                val placeable = measurable.measure(constraints)
+                val heightPx = (placeable.height * swell.coerceIn(0f, 1f)).roundToInt()
+                layout(placeable.width, heightPx) {
+                    placeable.placeRelative(0, 0)
+                }
+            },
+        contentAlignment = alignment,
+    ) {
         SweptLyricsLine(
             line = line,
             clock = clock,
             style = backingStyle,
-            // Subordinate to the lead, on the shared entrance/exit: it fades and
-            // lifts the last few pixels into place rather than cutting in, but
-            // never becomes brighter than the line it answers (spec 21/22).
             modifier = Modifier.graphicsLayer {
                 alpha = BACKING_ALPHA * swell
+                val s = 0.94f + 0.06f * swell
+                scaleX = s
+                scaleY = s
+                transformOrigin = TransformOrigin(
+                    when (textAlign) {
+                        TextAlign.Center -> 0.5f
+                        TextAlign.End -> 1f
+                        else -> 0f
+                    },
+                    0.5f,
+                )
                 translationY = (1f - swell) * BACKING_RISE_PX
             },
             dimAlpha = UNSUNG_ALPHA,

@@ -7,7 +7,8 @@ data class RemoteArtistRef(
      * Artist picture, when the surface that produced the ref had one — Explore
      * and search cards do, a track row's credit line does not.
      */
-    val artworkUrl: String? = null
+    val artworkUrl: String? = null,
+    val subscriberCountText: String? = null,
 )
 
 data class RemoteAlbumRef(
@@ -118,7 +119,8 @@ data class PlaybackSource(
 data class RemoteHomeSection(
     val title: String,
     val tracks: List<RemoteTrack> = emptyList(),
-    val collections: List<RemotePlaylistSummary> = emptyList()
+    val collections: List<RemotePlaylistSummary> = emptyList(),
+    val entries: List<BrowseEntry> = emptyList(),
 )
 
 data class RemoteSearchResponse(

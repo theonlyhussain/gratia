@@ -391,6 +391,112 @@ val MIGRATION_15_16 = object : Migration(15, 16) {
     }
 }
 
+/**
+ * Room migration from v16 to v17.
+ * Adds `cached_audio` table indexing temporarily playback-cached streams inside
+ * Media3's `audio_cache` [SimpleCache], completely separate from downloads and local songs.
+ */
+val MIGRATION_16_17 = object : Migration(16, 17) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS cached_audio (
+                songId TEXT NOT NULL PRIMARY KEY,
+                cacheKey TEXT NOT NULL,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                album TEXT DEFAULT NULL,
+                artworkUrl TEXT DEFAULT NULL,
+                coverArtPath TEXT DEFAULT NULL,
+                providerTrackId TEXT DEFAULT NULL,
+                storageProvider TEXT NOT NULL DEFAULT 'youtube_music',
+                durationMs INTEGER NOT NULL DEFAULT 0,
+                cachedBytes INTEGER NOT NULL DEFAULT 0,
+                contentLength INTEGER NOT NULL DEFAULT -1,
+                isComplete INTEGER NOT NULL DEFAULT 0,
+                cachedAt INTEGER NOT NULL DEFAULT 0,
+                lastAccessedAt INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+    }
+}
+
+/**
+ * Room migration from v17 to v18.
+ * Adds `qualifiedPlay` to `listening_events` so Overview/Top Songs/Artists/Albums
+ * share the exact same qualifying-play definition (`completed || (skipped && listened >= 30s)`).
+ */
+val MIGRATION_17_18 = object : Migration(17, 18) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE listening_events ADD COLUMN qualifiedPlay INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("UPDATE listening_events SET qualifiedPlay = 1 WHERE completed = 1")
+    }
+}
+
+/**
+ * Room migration from v18 to v19.
+ * Adds nullable JSON columns storing structured per-artist credits and remote artist IDs
+ * without altering or truncating the display `artist` credit.
+ */
+val MIGRATION_18_19 = object : Migration(18, 19) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE songs ADD COLUMN artistNamesJson TEXT DEFAULT NULL")
+        db.execSQL("ALTER TABLE songs ADD COLUMN providerArtistIdsJson TEXT DEFAULT NULL")
+    }
+}
+
+/**
+ * Room migration from v19 to v20.
+ * Ensures the `playback_history.playedAt` index created by [MIGRATION_13_14] is
+ * present even on v19 installations created fresh before [PlaybackHistoryEntity]
+ * declared `@Index(value = ["playedAt"])`.
+ */
+val MIGRATION_19_20 = object : Migration(19, 20) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_playback_history_playedAt ON playback_history(playedAt)")
+    }
+}
+
+/**
+ * Adds provider provenance, timing granularity, matched recording metadata, and
+ * pipeline version columns to `lyrics` while preserving all manual lyrics,
+ * offsets, active overrides, and offline cached entries.
+ */
+val MIGRATION_20_21 = object : Migration(20, 21) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        val existingColumns = mutableSetOf<String>()
+        db.query("PRAGMA table_info(lyrics)").use { cursor ->
+            val nameIdx = cursor.getColumnIndex("name")
+            while (cursor.moveToNext()) {
+                if (nameIdx >= 0) existingColumns.add(cursor.getString(nameIdx))
+            }
+        }
+        if ("sourceId" !in existingColumns) {
+            db.execSQL("ALTER TABLE lyrics ADD COLUMN sourceId TEXT")
+        }
+        if ("timingType" !in existingColumns) {
+            db.execSQL("ALTER TABLE lyrics ADD COLUMN timingType TEXT")
+        }
+        if ("matchedTitle" !in existingColumns) {
+            db.execSQL("ALTER TABLE lyrics ADD COLUMN matchedTitle TEXT")
+        }
+        if ("matchedArtist" !in existingColumns) {
+            db.execSQL("ALTER TABLE lyrics ADD COLUMN matchedArtist TEXT")
+        }
+        if ("matchedDurationMs" !in existingColumns) {
+            db.execSQL("ALTER TABLE lyrics ADD COLUMN matchedDurationMs INTEGER")
+        }
+        if ("matchedIsrc" !in existingColumns) {
+            db.execSQL("ALTER TABLE lyrics ADD COLUMN matchedIsrc TEXT")
+        }
+        if ("matchedVideoId" !in existingColumns) {
+            db.execSQL("ALTER TABLE lyrics ADD COLUMN matchedVideoId TEXT")
+        }
+        if ("pipelineVersion" !in existingColumns) {
+            db.execSQL("ALTER TABLE lyrics ADD COLUMN pipelineVersion INTEGER NOT NULL DEFAULT 0")
+        }
+    }
+}
+
 @Database(
     entities = [
         SongEntity::class,
@@ -408,8 +514,9 @@ val MIGRATION_15_16 = object : Migration(15, 16) {
         com.gratia.music.data.model.SavedArtistEntity::class,
         com.gratia.music.data.model.SavedAlbumEntity::class,
         com.gratia.music.data.model.PlaybackHistoryEntity::class,
+        com.gratia.music.data.model.CachedAudioEntity::class,
     ],
-    version = 16,
+    version = 21,
     exportSchema = false
 )
 abstract class GratiaDatabase : RoomDatabase() {
@@ -427,10 +534,45 @@ abstract class GratiaDatabase : RoomDatabase() {
     abstract fun savedArtistDao(): com.gratia.music.data.dao.SavedArtistDao
     abstract fun savedAlbumDao(): com.gratia.music.data.dao.SavedAlbumDao
     abstract fun playbackHistoryDao(): com.gratia.music.data.dao.PlaybackHistoryDao
+    abstract fun cachedAudioDao(): com.gratia.music.data.dao.CachedAudioDao
+
+    /**
+     * Atomically clears listening statistics and playback history while preserving
+     * all songs, downloads, playback cache, playlists, favorites, lyrics, and artwork.
+     */
+    @androidx.room.Transaction
+    open suspend fun clearListeningHistoryTransaction() {
+        listeningEventDao().clearAllHistory()
+        playbackHistoryDao().clear()
+        songDao().clearAllStats()
+    }
 
     companion object {
         @Volatile
         private var INSTANCE: GratiaDatabase? = null
+
+        internal val ALL_MIGRATIONS: Array<Migration> = arrayOf(
+            MIGRATION_1_2,
+            MIGRATION_2_3,
+            MIGRATION_3_4,
+            MIGRATION_4_5,
+            MIGRATION_5_6,
+            MIGRATION_6_7,
+            MIGRATION_7_8,
+            MIGRATION_8_9,
+            MIGRATION_9_10,
+            MIGRATION_10_11,
+            MIGRATION_11_12,
+            MIGRATION_12_13,
+            MIGRATION_13_14,
+            MIGRATION_14_15,
+            MIGRATION_15_16,
+            MIGRATION_16_17,
+            MIGRATION_17_18,
+            MIGRATION_18_19,
+            MIGRATION_19_20,
+            MIGRATION_20_21
+        )
 
         fun getInstance(context: Context): GratiaDatabase {
             return INSTANCE ?: synchronized(this) {
@@ -439,23 +581,7 @@ abstract class GratiaDatabase : RoomDatabase() {
                     GratiaDatabase::class.java,
                     "gratia_database"
                 )
-                    .addMigrations(
-                        MIGRATION_1_2,
-                        MIGRATION_2_3,
-                        MIGRATION_3_4,
-                        MIGRATION_4_5,
-                        MIGRATION_5_6,
-                        MIGRATION_6_7,
-                        MIGRATION_7_8,
-                        MIGRATION_8_9,
-                        MIGRATION_9_10,
-                        MIGRATION_10_11,
-                        MIGRATION_11_12,
-                        MIGRATION_12_13,
-                        MIGRATION_13_14,
-                        MIGRATION_14_15,
-                        MIGRATION_15_16
-                    )
+                    .addMigrations(*ALL_MIGRATIONS)
                     .build()
                 INSTANCE = instance
                 instance

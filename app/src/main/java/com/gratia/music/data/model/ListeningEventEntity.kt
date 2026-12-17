@@ -30,6 +30,8 @@ data class ListeningEventEntity(
     val source: String = MusicSource.LOCAL.name,
     val completed: Boolean = false,
     val skipped: Boolean = false,
+    /** Whether this event earned 1 qualifying play according to [com.gratia.music.player.ListeningRules]. */
+    val qualifiedPlay: Boolean = false,
 
     // ── Canonical identity snapshot (spec 13) ─────────────────────────────
     /** Track title at the moment of the play. Empty only on pre-v16 rows. */

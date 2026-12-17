@@ -1,5 +1,6 @@
 package com.gratia.music
 
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -25,6 +26,7 @@ class MainActivity : FragmentActivity() {
         splashScreen.setKeepOnScreenCondition { !appReady }
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        preferHighestRefreshRateMode()
 
         setContent {
             val context = LocalContext.current
@@ -44,4 +46,26 @@ class MainActivity : FragmentActivity() {
             }
         }
     }
-}
+
+    private fun preferHighestRefreshRateMode() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        runCatching {
+            val activeDisplay = display ?: return
+            val currentMode = activeDisplay.mode ?: return
+            val bestHighRefreshMode = activeDisplay.supportedModes
+                .filter {
+                    it.physicalWidth == currentMode.physicalWidth &&
+                        it.physicalHeight == currentMode.physicalHeight
+                }
+                .maxByOrNull { it.refreshRate }
+                ?: return
+            if (bestHighRefreshMode.modeId != currentMode.modeId &&
+                bestHighRefreshMode.refreshRate > currentMode.refreshRate
+            ) {
+                window.attributes = window.attributes.apply {
+                    preferredDisplayModeId = bestHighRefreshMode.modeId
+                }
+            }
+        }
+    }
+}

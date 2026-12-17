@@ -41,6 +41,7 @@ fun SongMenuSheet(
     showPlayNextAndFavorite: Boolean = true,
     downloadState: com.gratia.music.download.DownloadState = com.gratia.music.download.DownloadState.NotDownloaded,
     onDownload: () -> Unit = {},
+    onCancelDownload: (() -> Unit)? = null,
     onRemoveDownload: () -> Unit = {},
     onDismiss: () -> Unit,
     onPlayNext: () -> Unit = {},
@@ -54,18 +55,22 @@ fun SongMenuSheet(
     onGoToAlbum: (() -> Unit)? = null,
     onGoToArtist: (() -> Unit)? = null,
     hasLyrics: Boolean = true,
+    isRefreshingLyrics: Boolean = false,
+    onRefreshLyrics: (() -> Unit)? = null,
     onEditLyrics: (() -> Unit)? = null,
     onSongInfo: (() -> Unit)? = null,
     onOpenSleepTimer: () -> Unit = {},
     onOpenEqualizer: () -> Unit = {},
     onOpenLyricsTiming: (() -> Unit)? = null,
+    onAddToLibrary: (() -> Unit)? = null,
+    deleteLabel: String = "Delete from Library",
     onDelete: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = GratiaTheme.colors.surface,
+        containerColor = com.gratia.music.ui.glass.LiquidGlassOverlayContainerColor(GratiaTheme.colors.surface),
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         dragHandle = {
             Box(
@@ -153,20 +158,35 @@ fun SongMenuSheet(
                         ControlTile(
                             icon = Icons.Outlined.Download,
                             title = "Preparing download…",
-                            subtitle = "Finding the best audio quality",
+                            subtitle = if (onCancelDownload != null) "Tap to cancel" else "Finding the best audio quality",
                             iconTint = GratiaTheme.colors.accent,
-                            onClick = { /* in flight; nothing to do */ }
+                            onClick = {
+                                onCancelDownload?.invoke()
+                                if (onCancelDownload != null) onDismiss()
+                            }
                         )
                     }
                 } else if (downloadState is com.gratia.music.download.DownloadState.Downloading) {
                     item {
                         val progress = downloadState.progress
+                        val context = androidx.compose.ui.platform.LocalContext.current
+                        val byteLine = if (downloadState.bytesDownloaded > 0L) {
+                            val doneFmt = android.text.format.Formatter.formatShortFileSize(context, downloadState.bytesDownloaded)
+                            val totFmt = downloadState.totalBytes?.let { android.text.format.Formatter.formatShortFileSize(context, it) }
+                            val base = if (totFmt != null) "$doneFmt / $totFmt" else doneFmt
+                            if (onCancelDownload != null) "$base · Tap to cancel" else base
+                        } else if (onCancelDownload != null) {
+                            "Tap to cancel"
+                        } else null
                         ControlTile(
                             icon = Icons.Outlined.Download,
                             title = if (progress != null) "Downloading ${"%d%%".format((progress * 100).toInt())}" else "Downloading…",
-                            subtitle = null,
+                            subtitle = byteLine,
                             iconTint = GratiaTheme.colors.accent,
-                            onClick = { /* in flight; nothing to do */ }
+                            onClick = {
+                                onCancelDownload?.invoke()
+                                if (onCancelDownload != null) onDismiss()
+                            }
                         )
                     }
                 } else if (downloadState is com.gratia.music.download.DownloadState.Failed) {
@@ -273,6 +293,25 @@ fun SongMenuSheet(
                     )
                 }
 
+                // Refresh Lyrics — available from player controls when lyrics pipeline is reachable.
+                if (onRefreshLyrics != null) {
+                    item {
+                        ControlTile(
+                            icon = Icons.Outlined.Refresh,
+                            title = if (isRefreshingLyrics) "Refreshing lyrics…" else "Refresh Lyrics",
+                            subtitle = if (isRefreshingLyrics) "Checking lyrics sources" else "Fetch latest lyrics",
+                            iconTint = if (isRefreshingLyrics) GratiaTheme.colors.accent else GratiaTheme.colors.textPrimary,
+                            trailingLoading = isRefreshingLyrics,
+                            onClick = {
+                                if (!isRefreshingLyrics) {
+                                    onRefreshLyrics()
+                                    onDismiss()
+                                }
+                            }
+                        )
+                    }
+                }
+
                 // Edit Lyrics — only where a lyrics editor is actually reachable.
                 if (onEditLyrics != null) {
                     item {
@@ -361,8 +400,22 @@ fun SongMenuSheet(
                     }
                 }
 
-                // Delete from Library (Full width) — local rows only; a
-                // catalogue track is not something the app can delete.
+                // Add to Library — offered for unsaved online stream tracks.
+                if (onAddToLibrary != null) {
+                    item {
+                        ControlTile(
+                            icon = Icons.Outlined.LibraryAdd,
+                            title = "Add to Library",
+                            subtitle = "Save song to library",
+                            onClick = {
+                                onAddToLibrary()
+                                onDismiss()
+                            }
+                        )
+                    }
+                }
+
+                // Delete / Remove from Library (Full width) — only when saved/local/downloaded.
                 if (onDelete != null) {
                 item(span = { GridItemSpan(2) }) {
                     Box(
@@ -388,7 +441,7 @@ fun SongMenuSheet(
                                 modifier = Modifier.size(20.dp)
                             )
                             Text(
-                                text = "Delete from Library",
+                                text = deleteLabel,
                                 fontFamily = Inter,
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 14.sp,
@@ -409,6 +462,7 @@ private fun ControlTile(
     title: String,
     subtitle: String?,
     iconTint: Color = GratiaTheme.colors.textPrimary,
+    trailingLoading: Boolean = false,
     onClick: () -> Unit
 ) {
     Box(
@@ -434,12 +488,20 @@ private fun ControlTile(
                     .padding(5.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = iconTint,
-                    modifier = Modifier.size(16.dp)
-                )
+                if (trailingLoading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = iconTint,
+                    )
+                } else {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = iconTint,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
             }
 
             // Title and subtitle

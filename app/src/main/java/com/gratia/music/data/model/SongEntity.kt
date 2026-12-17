@@ -59,6 +59,10 @@ data class SongEntity(
     val providerArtistId: String? = null,
     val providerAlbumId: String? = null,
     val artworkUrl: String? = null,
+    /** JSON-encoded array of individual artist names when structured credits were supplied (v19). */
+    val artistNamesJson: String? = null,
+    /** JSON-encoded array of corresponding remote artist channel IDs paired with [artistNamesJson] (v19). */
+    val providerArtistIdsJson: String? = null,
     
     // Audio quality metadata — added in v2
     val format: String? = null,

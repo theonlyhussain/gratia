@@ -14,8 +14,9 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
@@ -27,20 +28,43 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import com.gratia.music.GratiaApp
 import com.gratia.music.ui.components.SongMenuSheet
 import com.gratia.music.ui.components.SongInfoDialog
+import com.gratia.music.ui.glass.LiquidGlassOverlayContainerColor
+import com.gratia.music.ui.glass.LocalLiquidGlassBackdrop
+import com.gratia.music.ui.glass.optionalLayerBackdrop
+import com.gratia.music.ui.glass.rememberOptionalLayerBackdrop
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -61,10 +85,16 @@ import com.gratia.music.ui.components.GratiaText
 import com.gratia.music.ui.lyrics.LyricsSkeleton
 import com.gratia.music.ui.lyrics.SyncedLyricsView
 import com.gratia.music.ui.lyrics.LyricsEditorSheet
+import com.gratia.music.ui.glass.LiquidGlassOverlayContainerColor
+import com.gratia.music.ui.glass.LocalLiquidGlassBackdrop
+import com.gratia.music.ui.glass.LocalLiquidGlassState
+import com.gratia.music.ui.glass.optionalLayerBackdrop
+import com.gratia.music.ui.glass.rememberOptionalLayerBackdrop
 import com.gratia.music.ui.theme.GratiaTheme
 import com.gratia.music.ui.theme.SpaceGrotesk
 import com.gratia.music.ui.LocalSnackbarHostState
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -93,7 +123,7 @@ enum class PlayerContentMode {
  * damping would have, easing out hard at the end so the square comes to rest
  * rather than stopping.
  */
-private const val COLLAPSE_MS = 420
+private const val COLLAPSE_MS = 260
 
 /**
  * How long the panel — lyrics or queue — takes to fade up once the artwork has
@@ -105,7 +135,7 @@ private const val COLLAPSE_MS = 420
  * following. Deferred, the expense lands where nothing is moving and a dropped
  * frame is invisible.
  */
-private const val PANEL_FADE_MS = 200
+private const val PANEL_FADE_MS = 140
 
 /**
  * How far the player must be dragged down before releasing collapses it.
@@ -124,6 +154,115 @@ private val DISMISS_DISTANCE = 120.dp
  * [CollapseGesture.decide] so the acceptance bar can be unit-tested.
  */
 private const val DISMISS_VELOCITY = CollapseGesture.FLING_VELOCITY_PX_S
+
+/** Floor alpha keeping the fading player subtree laid out so portal artwork still records. */
+private const val DOCK_FADE_FLOOR = 1f / 255f
+
+/**
+ * Per-frame portal coordinates shared between [CollapsingArtwork]/[CompactPlayerHeader]
+ * recording and [ExpandedPlayer] unclipped root drawing.
+ */
+private class DockPortalFrame {
+    var rootCoords: LayoutCoordinates? = null
+    var targetMode: PlayerContentMode? by mutableStateOf(null)
+    var targetOpenScreenRect by mutableStateOf<Rect?>(null)
+    var targetCorner by mutableStateOf(HERO_CORNER)
+    var portalLeft: Float = 0f
+    var portalTop: Float = 0f
+    var portalScaleX: Float = 1f
+    var portalScaleY: Float = 1f
+    var active: Boolean = false
+}
+
+@Composable
+internal fun Modifier.expandedHeaderCollapseGesture(
+    enabled: Boolean,
+    currentOffsetPx: () -> Float = { 0f },
+    onStart: () -> Unit,
+    onDelta: (Float) -> Unit,
+    onEnd: (Float) -> Unit,
+    onCancel: () -> Unit,
+): Modifier {
+    val currentEnabled by rememberUpdatedState(enabled)
+    val currentOffsetProvider by rememberUpdatedState(currentOffsetPx)
+    val currentOnStart by rememberUpdatedState(onStart)
+    val currentOnDelta by rememberUpdatedState(onDelta)
+    val currentOnEnd by rememberUpdatedState(onEnd)
+    val currentOnCancel by rememberUpdatedState(onCancel)
+
+    return pointerInput(Unit) {
+        val slop = viewConfiguration.touchSlop
+        val maxVelocity = viewConfiguration.maximumFlingVelocity
+        awaitEachGesture {
+            // Observe in Initial pass so downward collapse gestures starting on artwork,
+            // title/artist, empty background, or near glass controls are claimed once
+            // vertical-downward touch slop is crossed, while child taps and horizontal
+            // drags (pager swipes / seek bar scrubs) stay completely unblocked.
+            val down = awaitFirstDown(
+                requireUnconsumed = false,
+                pass = PointerEventPass.Initial,
+            )
+            if (!currentEnabled) return@awaitEachGesture
+            val pointer = down.id
+            var claimedChange: PointerInputChange? = null
+
+            while (claimedChange == null) {
+                val change = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull { it.id == pointer }
+                    ?: return@awaitEachGesture
+                if (!change.pressed || change.changedToUpIgnoreConsumed() || change.isConsumed) {
+                    return@awaitEachGesture
+                }
+                if (!currentEnabled) return@awaitEachGesture
+                val moved = change.position - down.position
+                val isHorizontal = abs(moved.x) >= slop && abs(moved.x) >= abs(moved.y)
+                if (isHorizontal) return@awaitEachGesture
+
+                val isVerticalDown = moved.y >= slop && abs(moved.x) < moved.y * 0.9f
+                val isCatchingMidDrag = currentOffsetProvider() > 0f &&
+                    abs(moved.y) >= slop &&
+                    abs(moved.y) > abs(moved.x) * 1.15f
+                if (!isVerticalDown && !isCatchingMidDrag) {
+                    if (moved.y < -slop && abs(moved.y) > abs(moved.x) && currentOffsetProvider() <= 0f) {
+                        return@awaitEachGesture
+                    }
+                    continue
+                }
+
+                change.consume()
+                claimedChange = change
+            }
+
+            val startChange = claimedChange ?: return@awaitEachGesture
+            val tracker = VelocityTracker()
+            tracker.addPointerInputChange(down)
+            tracker.addPointerInputChange(startChange)
+
+            currentOnStart()
+            currentOnDelta(startChange.position.y - down.position.y)
+
+            var finished = false
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val change = event.changes.firstOrNull { it.id == pointer } ?: break
+                if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                    change.consume()
+                    finished = true
+                    break
+                }
+                val dy = change.positionChange().y
+                change.consume()
+                tracker.addPointerInputChange(change)
+                currentOnDelta(dy)
+            }
+
+            if (finished) {
+                currentOnEnd(tracker.calculateVelocity().y.coerceIn(-maxVelocity, maxVelocity))
+            } else {
+                currentOnCancel()
+            }
+        }
+    }
+}
 
 /**
  * Full-screen expanded player with a unified transformation system.
@@ -144,7 +283,7 @@ private const val DISMISS_VELOCITY = CollapseGesture.FLING_VELOCITY_PX_S
  * 3. Progress bar
  * 4. Playback controls (Prev / Play-Pause / Next)
  * 5. Action row (Lyrics / Connect / Queue)
- * 6. Scrollable: About the Artist, Credits
+ * 6. Scrollable: Credits
  *
  * Layout in Lyrics/Queue mode (transitionProgress = 1f):
  * 1. Compact Header (small artwork + track info + favorite + more)
@@ -173,19 +312,27 @@ fun ExpandedPlayer(
     onNavigateToRemoteAlbum: (String) -> Unit = {},
     onNavigateToRemoteArtist: (String) -> Unit = {},
     onNavigateToEqualizer: () -> Unit = {},
-    onDismiss: () -> Unit = { playerViewModel.collapsePlayer() }
+    onDismiss: () -> Unit = { playerViewModel.collapsePlayer() },
+    externalContentMode: PlayerContentMode? = null,
+    onExternalContentModeChange: ((PlayerContentMode) -> Unit)? = null,
+    expansionController: PlayerExpansionController? = null,
+    sheetOffsetProvider: (() -> Float)? = null,
+    onSheetDragStart: () -> Unit = {},
+    onSheetDragDelta: (Float) -> Unit = {},
+    onSheetDragEnd: (Float) -> Unit = {},
+    onSheetDragCancel: () -> Unit = {},
 ) {
     val currentSong by playerViewModel.currentSong.collectAsState()
     val currentLyrics by playerViewModel.currentLyrics.collectAsState()
     val isLyricsLoading by playerViewModel.isLyricsLoading.collectAsState()
     val isPlaying by playerViewModel.isPlaying.collectAsState()
-    val currentTimeMs by playerViewModel.currentTimeMs.collectAsState()
-    val durationMs by playerViewModel.durationMs.collectAsState()
 
     val favoriteSongIds by playerViewModel.favoriteSongIds.collectAsState()
+    val librarySongIds by playerViewModel.librarySongIds.collectAsState()
+    val isLyricsRefreshing by playerViewModel.isLyricsRefreshing.collectAsState()
     val isFavorite = currentSong?.id?.let { favoriteSongIds.contains(it) } ?: false
-    val artistInfos by playerViewModel.artistInfos.collectAsState()
     val trackCredits by playerViewModel.trackCredits.collectAsState()
+    val trackCreditSources by playerViewModel.trackCreditSources.collectAsState()
 
     val snackbarHostState = LocalSnackbarHostState.current
     val scope = rememberCoroutineScope()
@@ -218,15 +365,14 @@ fun ExpandedPlayer(
     val settingsDataStore = remember { com.gratia.music.data.SettingsDataStore(context) }
     val animateWordFill by settingsDataStore.animatedWordLyricsFlow.collectAsState(initial = true)
     val reduceAnimation by settingsDataStore.reduceAnimationFlow.collectAsState(initial = false)
-
-    val progress = if (durationMs > 0) {
-        (currentTimeMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-    } else 0f
+    val playerTheme by settingsDataStore.playerThemeFlow.collectAsState(
+        initial = com.gratia.music.data.PlayerTheme.SIMPLE,
+    )
 
     // --- Color extraction (cached on IO thread) ---
     var coverColors by remember { mutableStateOf(CoverColorCache.FALLBACK) }
-    LaunchedEffect(song.id, song.coverArtPath) {
-        coverColors = CoverColorCache.getColors(song.id, song.coverArtPath)
+    LaunchedEffect(song.id, song.coverArtPath, song.artworkUrl) {
+        coverColors = CoverColorCache.getColors(song.id, song.coverArtPath ?: song.artworkUrl)
     }
 
     // --- State for progress bar drag interaction ---
@@ -259,17 +405,20 @@ fun ExpandedPlayer(
     // not, and the stopwatch control that used to toggle this is gone.
     val enableEstimatedTimings = false
 
-    // --- Credits and Bio state ---
-    var showBiographySheet by remember { mutableStateOf(false) }
+    // --- Credits state ---
     var showCreditsSheet by remember { mutableStateOf(false) }
-    var selectedBioArtist by remember { mutableStateOf("") }
     
     // --- Multiple Artists state ---
     var showMultipleArtistSelector by remember { mutableStateOf(false) }
     var multipleArtistsList by remember { mutableStateOf<List<String>>(emptyList()) }
 
-    // --- Content mode state ---
-    var contentMode by remember { mutableStateOf(PlayerContentMode.Normal) }
+    // --- Content mode state (optionally hoisted so collapse preserves Lyrics/Queue) ---
+    var internalContentMode by remember { mutableStateOf(PlayerContentMode.Normal) }
+    val contentMode = externalContentMode ?: internalContentMode
+    fun setContentMode(next: PlayerContentMode) {
+        if (onExternalContentModeChange != null) onExternalContentModeChange(next)
+        else internalContentMode = next
+    }
 
     // --- Fullscreen content mode (header dimmed after inactivity, Lyrics only) ---
     var isFullscreenContent by remember { mutableStateOf(false) }
@@ -278,25 +427,8 @@ fun ExpandedPlayer(
     // CONTINUOUS TRANSITION PROGRESS (the core animation value)
     // 0f = Normal player, 1f = Lyrics/Queue compact mode
     // ======================================================================
-    val transitionProgress = remember { Animatable(0f) }
-
-    // Which screen is actually composed. Held apart from [contentMode] on
-    // purpose, because the artwork is drawn by the *normal* layout throughout
-    // the travel and only handed over once it has arrived.
-    //
-    // Opening, that means staying on the normal layout for the whole collapse
-    // and switching at the end, when the artwork has already become the compact
-    // header and the two screens are the same picture. Switching at the start
-    // instead is what left nothing to animate: the sleeve being collapsed lived
-    // in the screen that had just been thrown away.
-    //
-    // Closing is the mirror, and it has to be immediate rather than deferred,
-    // because there is no collapsed sleeve to expand in the normal layout until
-    // the normal layout is composed. It can afford to be: at the far end of the
-    // travel both layouts draw the identical square, so the swap is invisible
-    // either way round. What differs is only which of the two owns the artwork
-    // while it moves.
-    var renderedMode by remember { mutableStateOf(PlayerContentMode.Normal) }
+    val transitionProgress = remember { Animatable(if (contentMode == PlayerContentMode.Normal) 0f else 1f) }
+    var renderedMode by remember { mutableStateOf(contentMode) }
 
     LaunchedEffect(contentMode, reduceAnimation) {
         val target = if (contentMode == PlayerContentMode.Normal) 0f else 1f
@@ -349,14 +481,13 @@ fun ExpandedPlayer(
         }
     }
 
-    val isAnyOverlayOpen = showBiographySheet || showCreditsSheet || showSongMenu ||
+    val isAnyOverlayOpen = showCreditsSheet || showSongMenu ||
             showLyricsEditor || showAddToPlaylist ||
             showDeleteConfirm || showSongInfo || showMultipleArtistSelector || showLyricsTiming
 
     // Intercept back button for ALL overlays + content modes + normal closing
     androidx.activity.compose.BackHandler(enabled = true) {
         when {
-            showBiographySheet -> showBiographySheet = false
             showCreditsSheet -> showCreditsSheet = false
             showSongMenu -> showSongMenu = false
             showLyricsEditor -> showLyricsEditor = false
@@ -366,7 +497,7 @@ fun ExpandedPlayer(
             showMultipleArtistSelector -> showMultipleArtistSelector = false
             showLyricsTiming -> showLyricsTiming = false
             contentMode != PlayerContentMode.Normal -> {
-                contentMode = PlayerContentMode.Normal
+                setContentMode(PlayerContentMode.Normal)
             }
             else -> onDismiss()
         }
@@ -375,16 +506,21 @@ fun ExpandedPlayer(
     val motion = GratiaTheme.motion
 
     // ======================================================================
-    // SWIPE-TO-DISMISS — physically follows finger
+    // SWIPE-TO-DISMISS & EXPANSION DOCKING
     // ======================================================================
     val dismissOffsetY = remember { Animatable(0f) }
+    val currentSheetOffset: () -> Float = {
+        expansionController?.offsetPx ?: sheetOffsetProvider?.invoke() ?: dismissOffsetY.value
+    }
+    val hasExternalMotion = expansionController != null || sheetOffsetProvider != null
     val dismissAlpha by animateFloatAsState(
-        targetValue = if (dismissOffsetY.value > 0f) {
-            (1f - (dismissOffsetY.value / 800f)).coerceIn(0.3f, 1f)
+        targetValue = if (!hasExternalMotion && currentSheetOffset() > 0f) {
+            (1f - (currentSheetOffset() / 800f)).coerceIn(0.3f, 1f)
         } else 1f,
         animationSpec = tween(motion.instant),
         label = "dismissAlpha"
     )
+    var normalScrollDragStarted by remember { mutableStateOf(false) }
 
     val dismissThresholdPx = with(density) { DISMISS_DISTANCE.toPx() }
 
@@ -396,25 +532,74 @@ fun ExpandedPlayer(
     // collection of the same name. A local file has no remote identity, so its
     // artist/album text stays inert metadata. A downloaded remote track keeps
     // its ids, so it still opens the remote page.
-    fun openArtistOf(target: com.gratia.music.data.model.SongEntity) {
-        if (!target.hasRemoteIdentity()) return
-        val remoteId = target.providerArtistId
-        if (!remoteId.isNullOrBlank()) {
-            onDismiss()
-            onNavigateToRemoteArtist(remoteId)
-            return
-        }
-        // No catalogue id on the model: offer the name picker rather than
-        // routing a remote artist onto a local collection page.
-        val parsed = com.gratia.music.utils.ArtistParser.parseArtists(target.artist)
-        if (parsed.size > 1) {
-            multipleArtistsList = parsed
-            showMultipleArtistSelector = true
+    fun handleArtistOutcome(outcome: ArtistClickResolver.Outcome) {
+        when (outcome) {
+            is ArtistClickResolver.Outcome.OpenRemoteArtist -> {
+                onDismiss()
+                onNavigateToRemoteArtist(outcome.channelId)
+            }
+            is ArtistClickResolver.Outcome.OpenLocalArtist -> {
+                onDismiss()
+                onNavigateToArtist(outcome.artistName)
+            }
+            is ArtistClickResolver.Outcome.ShowMultiArtistPicker -> {
+                multipleArtistsList = outcome.artists
+                showMultipleArtistSelector = true
+            }
+            is ArtistClickResolver.Outcome.ResolveRemoteByName -> {
+                scope.launch {
+                    val isOnline = com.gratia.music.data.network.NetworkMonitor.isOnline.value
+                    val onlineEnabled = runCatching {
+                        com.gratia.music.data.SettingsDataStore(context).onlineDataEnabledFlow.first()
+                    }.getOrDefault(true)
+                    val remoteAllowed = com.gratia.music.data.local.LocalAudioAvailability
+                        .isRemoteNetworkAllowed(isOnline, onlineEnabled)
+
+                    val resolvedId = if (remoteAllowed) {
+                        withContext<String?>(Dispatchers.IO) {
+                            runCatching {
+                                GratiaApp.instance.providerManager.youtubeMusicProvider
+                                    .search(outcome.artistName, filter = "artists", limit = 3)
+                                    .artists
+                                    .firstOrNull { !it.id.isNullOrBlank() }
+                                    ?.id
+                            }.getOrNull()
+                        }
+                    } else null
+
+                    if (!resolvedId.isNullOrBlank()) {
+                        onDismiss()
+                        onNavigateToRemoteArtist(resolvedId)
+                    } else {
+                        val hasLocalTracks = withContext<Boolean>(Dispatchers.IO) {
+                            GratiaApp.instance.database.songDao()
+                                .getSongsByArtistDirect(outcome.artistName)
+                                .isNotEmpty()
+                        }
+                        if (outcome.allowLocalFallback || hasLocalTracks) {
+                            onDismiss()
+                            onNavigateToArtist(outcome.artistName)
+                        } else {
+                            snackbarHostState.showSnackbar("Connect to view ${outcome.artistName}")
+                        }
+                    }
+                }
+            }
+            ArtistClickResolver.Outcome.NoOp -> Unit
         }
     }
 
+    fun openArtistOf(target: com.gratia.music.data.model.SongEntity) {
+        handleArtistOutcome(ArtistClickResolver.resolveInitialClick(target))
+    }
+
     fun openAlbumOf(target: com.gratia.music.data.model.SongEntity) {
-        if (!target.hasRemoteIdentity()) return
+        if (!target.hasRemoteIdentity()) {
+            val localAlbum = target.album?.takeIf { it.isNotBlank() } ?: return
+            onDismiss()
+            onNavigateToAlbum(localAlbum)
+            return
+        }
         val albumId = target.providerAlbumId
         if (!albumId.isNullOrBlank()) {
             onDismiss()
@@ -422,16 +607,35 @@ fun ExpandedPlayer(
         }
     }
 
-    // The collapse gesture belongs to the handle — see [PlayerCollapseHandle].
-    // What the parent owns is the travel: the handle reports deltas, the player
-    // follows the finger, and when the finger lifts the decision is made from
-    // the total travel and the smoothed release velocity.
+    fun startSheetCollapseIfNeeded() {
+        if (expansionController != null) {
+            if (!normalScrollDragStarted) {
+                normalScrollDragStarted = true
+                expansionController.startExpandedDrag()
+            }
+            return
+        }
+        if (sheetOffsetProvider != null && !normalScrollDragStarted) {
+            normalScrollDragStarted = true
+            onSheetDragStart()
+        }
+    }
+
     fun followCollapseDrag(deltaPx: Float) {
+        if (expansionController != null) {
+            if (!normalScrollDragStarted) {
+                normalScrollDragStarted = true
+                expansionController.startExpandedDrag()
+            }
+            expansionController.dragExpanded(deltaPx)
+            return
+        }
+        if (sheetOffsetProvider != null) {
+            onSheetDragDelta(deltaPx)
+            return
+        }
         if (deltaPx <= 0f && dismissOffsetY.value <= 0f) return
         val raw = (dismissOffsetY.value + deltaPx).coerceAtLeast(0f)
-        // Rubber-band past the threshold: the player keeps answering the finger
-        // but each extra pixel buys less and less, so the travel past the point
-        // of no return reads as resistance rather than runaway.
         val resolved = if (raw > dismissThresholdPx) {
             dismissThresholdPx + (raw - dismissThresholdPx) * 0.35f
         } else raw
@@ -439,6 +643,15 @@ fun ExpandedPlayer(
     }
 
     fun endCollapseGesture(velocityPxS: Float) {
+        normalScrollDragStarted = false
+        if (expansionController != null) {
+            expansionController.release(velocityPxS)
+            return
+        }
+        if (sheetOffsetProvider != null) {
+            onSheetDragEnd(velocityPxS)
+            return
+        }
         scope.launch {
             val dragged = dismissOffsetY.value
             val shouldCollapse = CollapseGesture.decide(
@@ -450,9 +663,19 @@ fun ExpandedPlayer(
                 onDismiss()
                 dismissOffsetY.snapTo(0f)
             } else {
-                // Not enough. Hand it back, the way it came.
                 dismissOffsetY.animateTo(0f, motion.springStiff())
             }
+        }
+    }
+
+    fun cancelCollapseGesture() {
+        normalScrollDragStarted = false
+        if (expansionController != null) {
+            expansionController.cancel()
+        } else if (sheetOffsetProvider != null) {
+            onSheetDragCancel()
+        } else {
+            scope.launch { dismissOffsetY.animateTo(0f, motion.springStiff()) }
         }
     }
 
@@ -465,11 +688,13 @@ fun ExpandedPlayer(
     // ======================================================================
     // SMOOTH VISUAL TIME INTERPOLATOR — strictly monotonic for silky lyrics
     // ======================================================================
-    val visualTimeState = remember { mutableLongStateOf(currentTimeMs) }
-    val latestCurrentTime by rememberUpdatedState(currentTimeMs)
+    val visualTimeState = remember { mutableLongStateOf(playerViewModel.currentTimeMs.value) }
+    var seekGeneration by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(isPlaying) {
-        if (isPlaying) {
+    val isLyricsVisualLoopActive = isPlaying && renderedMode == PlayerContentMode.Lyrics
+    LaunchedEffect(isLyricsVisualLoopActive, seekGeneration) {
+        if (isLyricsVisualLoopActive) {
+            visualTimeState.longValue = playerViewModel.currentTimeMs.value
             var lastRealtime = android.os.SystemClock.elapsedRealtime()
             while (isActive) {
                 androidx.compose.runtime.withFrameNanos {
@@ -477,11 +702,11 @@ fun ExpandedPlayer(
                     val delta = (now - lastRealtime).coerceAtLeast(0L)
                     lastRealtime = now
                     
-                    val actualTime = latestCurrentTime
+                    val actualTime = playerViewModel.currentTimeMs.value
                     val diff = actualTime - visualTimeState.longValue
                     
-                    // If the time difference is massive (>1000ms), it's a seek. Snap immediately.
-                    if (kotlin.math.abs(diff) > 1000L) {
+                    // Snap immediately on seeks (>350ms jump) instead of sluggishly catching up.
+                    if (kotlin.math.abs(diff) > 350L) {
                         visualTimeState.longValue = actualTime
                     } else {
                         // Phase-Locked Loop: smoothly adjust visual time to match actual time.
@@ -493,7 +718,9 @@ fun ExpandedPlayer(
                 }
             }
         } else {
-            visualTimeState.longValue = latestCurrentTime
+            playerViewModel.currentTimeMs.collect { actualTime ->
+                visualTimeState.longValue = actualTime
+            }
         }
     }
 
@@ -547,112 +774,282 @@ fun ExpandedPlayer(
         label = "headerAlpha"
     )
 
-    // Nested scroll connection for swipe-to-dismiss
-    //
-    // Deliberately narrow. It does two things and nothing else:
-    //
-    //  1. **Pre-scroll**: while a handle drag is holding the panel down and the
-    //     finger moves up, the drag follows rather than the content — the
-    //     player returns to expanded with the finger instead of the lyrics
-    //     scrolling underneath a held-open sheet.
-    //
-    //  2. **Pre-fling**: a drag in progress is judged by [CollapseGesture.decide]
-    //     — past the threshold it collapses, short of it it springs back.
-    //
-    // What it deliberately does NOT do is watch the content's leftover scroll
-    // (onPostScroll). That was the route by which a downward scroll at the top
-    // of the lyrics — or any upward fling of content that had nowhere left to
-    // go — translated into a dismissal gesture, which is exactly the coupling
-    // the handle exists to break: the lyrics own their vertical scrolling, and
-    // the one gesture that leaves this screen starts at the handle.
-    val nestedScrollConnection = remember(isAnyOverlayOpen) {
+    // Nested scroll connection for swipe-to-dismiss & list scroll boundary handoff
+    val nestedScrollConnection = remember(isAnyOverlayOpen, renderedMode, expansionController, sheetOffsetProvider) {
         object : NestedScrollConnection {
             override fun onPreScroll(
                 available: androidx.compose.ui.geometry.Offset,
                 source: NestedScrollSource
             ): androidx.compose.ui.geometry.Offset {
-                if (isAnyOverlayOpen) return androidx.compose.ui.geometry.Offset.Zero
+                if (isAnyOverlayOpen || isDragging) return androidx.compose.ui.geometry.Offset.Zero
 
-                if (dismissOffsetY.value > 0f && available.y < 0) {
-                    val newOffset = (dismissOffsetY.value + available.y).coerceAtLeast(0f)
-                    val consumed = dismissOffsetY.value - newOffset
-                    scope.launch { dismissOffsetY.snapTo(newOffset) }
-                    return androidx.compose.ui.geometry.Offset(0f, -consumed)
+                val offsetNow = currentSheetOffset()
+                if (offsetNow > 0f && available.y < 0f && source == NestedScrollSource.UserInput) {
+                    startSheetCollapseIfNeeded()
+                    val consumedY = available.y.coerceAtLeast(-offsetNow)
+                    followCollapseDrag(consumedY)
+                    return androidx.compose.ui.geometry.Offset(0f, consumedY)
+                }
+                return androidx.compose.ui.geometry.Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: androidx.compose.ui.geometry.Offset,
+                available: androidx.compose.ui.geometry.Offset,
+                source: NestedScrollSource,
+            ): androidx.compose.ui.geometry.Offset {
+                if (isAnyOverlayOpen || isDragging) {
+                    return androidx.compose.ui.geometry.Offset.Zero
+                }
+                if (source == NestedScrollSource.UserInput && available.y > 0f) {
+                    val allowHandoff = if (renderedMode == PlayerContentMode.Normal) {
+                        true
+                    } else {
+                        // In Lyrics/Queue lists, hand off downward drag once the list starts at its
+                        // top boundary (nothing scrolled down) or if a collapse drag is already active.
+                        normalScrollDragStarted || consumed.y == 0f
+                    }
+                    if (allowHandoff) {
+                        startSheetCollapseIfNeeded()
+                        followCollapseDrag(available.y)
+                        return androidx.compose.ui.geometry.Offset(0f, available.y)
+                    }
                 }
                 return androidx.compose.ui.geometry.Offset.Zero
             }
 
             override suspend fun onPreFling(available: androidx.compose.ui.unit.Velocity): androidx.compose.ui.unit.Velocity {
-                val dragged = dismissOffsetY.value
-                // Deliberate collapse, or not. Velocity can stand in for distance
-                // only when the drag also travelled most of the way there —
-                // speed by itself was letting an almost-still touch collapse the
-                // player.
-                val shouldDismiss = CollapseGesture.decide(
-                    draggedPx = dragged,
-                    thresholdPx = dismissThresholdPx,
-                    velocityPxS = available.y,
-                )
-                if (shouldDismiss) {
-                    onDismiss()
-                    dismissOffsetY.snapTo(0f)
+                val dragged = currentSheetOffset()
+                if (dragged > 0f || normalScrollDragStarted) {
+                    endCollapseGesture(available.y)
                     return available
-                } else if (dragged > 0f) {
-                    // Not enough. Hand it back, the way it came.
-                    dismissOffsetY.animateTo(
-                        targetValue = 0f,
-                        animationSpec = motion.springStiff()
-                    )
-                    return available
+                }
+                return androidx.compose.ui.unit.Velocity.Zero
+            }
+
+            override suspend fun onPostFling(
+                consumed: androidx.compose.ui.unit.Velocity,
+                available: androidx.compose.ui.unit.Velocity,
+            ): androidx.compose.ui.unit.Velocity {
+                if (normalScrollDragStarted || currentSheetOffset() > 0f) {
+                    endCollapseGesture(available.y)
                 }
                 return androidx.compose.ui.unit.Velocity.Zero
             }
         }
     }
 
+    val dock = LocalPlayerDock.current
+    val dockPortalFrame = remember { DockPortalFrame() }
+    val sleeveLayer = rememberGraphicsLayer()
+    val isClosingNow = expansionController?.isClosing == true
+
+    DisposableEffect(dock) {
+        onDispose {
+            dock?.targetReady = false
+        }
+    }
+
+    // Reset target bounds cleanly when switching modes so Normal <-> Compact never cross-read rects.
+    LaunchedEffect(renderedMode) {
+        if (dockPortalFrame.targetMode != renderedMode) {
+            dockPortalFrame.targetOpenScreenRect = null
+            dockPortalFrame.targetMode = renderedMode
+            dockPortalFrame.active = false
+            dock?.targetReady = false
+        }
+    }
+
+    val openProvider: () -> Float = {
+        when {
+            expansionController != null -> expansionController.openFraction
+            sheetOffsetProvider != null && dock != null -> dock.openFraction()
+            else -> 1f
+        }
+    }
+    val hasPortalDock = hasExternalMotion && !reduceAnimation && dock != null && dock.attached
+    val isPortalActive: () -> Boolean = {
+        val t = openProvider()
+        hasPortalDock && t > 0f && t < 1f && dockPortalFrame.rootCoords?.isAttached == true && dockPortalFrame.targetOpenScreenRect != null
+    }
+    // Hide in-place sheet artwork whenever the MiniPlayer art should own the cover at t <= 0f
+    // OR during t in (0f, 1f) before the portal target coords finish their first measure pass,
+    // so ExpandedPlayer never flashes a duplicate cover on frame 0 before portal coordinates land.
+    val shouldHideArtAtRestZero: () -> Boolean = {
+        val t = openProvider()
+        hasPortalDock && (t <= 0f || (t < 1f && !isPortalActive()))
+    }
+    DisposableEffect(dock) {
+        onDispose {
+            dock?.targetReady = false
+        }
+    }
+
+    fun computePortalMetrics(): Rect? {
+        val openScreen = dockPortalFrame.targetOpenScreenRect ?: return null
+        val rootCoords = dockPortalFrame.rootCoords?.takeIf { it.isAttached } ?: return null
+        if (openScreen.width <= 0f || openScreen.height <= 0f) return null
+        val rootOrigin = runCatching { rootCoords.localToScreen(Offset.Zero) }.getOrNull() ?: return null
+        val t = openProvider()
+        val miniScreen = dock?.miniArtOnScreen() ?: run {
+            val miniSize = with(density) { 44.dp.toPx() }
+            val fallbackLeft = rootOrigin.x + (rootCoords.size.width - miniSize) / 2f
+            val fallbackTop = rootOrigin.y + rootCoords.size.height - with(density) { 96.dp.toPx() }
+            Rect(Offset(fallbackLeft, fallbackTop), Size(miniSize, miniSize))
+        }
+        val currentScreen = PlayerDock.interpolateArtworkRect(miniScreen, openScreen, t)
+        return currentScreen.translate(-rootOrigin.x, -rootOrigin.y)
+    }
+
+    val portalScaleProvider: () -> Float = {
+        val openScreen = dockPortalFrame.targetOpenScreenRect
+        val currentInRoot = computePortalMetrics()
+        if (openScreen != null && openScreen.width > 0f && currentInRoot != null) {
+            (currentInRoot.width / openScreen.width).coerceAtLeast(0.05f)
+        } else {
+            1f
+        }
+    }
+
+    val recordArtContent: (ContentDrawScope.(() -> Unit) -> Unit) = { drawBody ->
+        if (isPortalActive()) {
+            val currentInRoot = computePortalMetrics()
+            val openScreen = dockPortalFrame.targetOpenScreenRect
+            if (currentInRoot != null && openScreen != null && openScreen.width > 0f && openScreen.height > 0f) {
+                dockPortalFrame.portalLeft = currentInRoot.left
+                dockPortalFrame.portalTop = currentInRoot.top
+                dockPortalFrame.portalScaleX = (currentInRoot.width / openScreen.width).coerceAtLeast(0.01f)
+                dockPortalFrame.portalScaleY = (currentInRoot.height / openScreen.height).coerceAtLeast(0.01f)
+                dockPortalFrame.active = true
+                sleeveLayer.record { drawBody() }
+            } else {
+                dockPortalFrame.active = false
+            }
+        } else {
+            dockPortalFrame.active = false
+        }
+    }
+
+    fun reportModeArtCoords(mode: PlayerContentMode, coords: LayoutCoordinates) {
+        if (!coords.isAttached || renderedMode != mode) return
+        val size = coords.size
+        if (size.width <= 0 || size.height <= 0) return
+        val tl = runCatching { coords.localToScreen(Offset.Zero) }.getOrNull() ?: return
+        val br = runCatching { coords.localToScreen(Offset(size.width.toFloat(), size.height.toFloat())) }.getOrNull() ?: return
+        dockPortalFrame.targetMode = mode
+        dockPortalFrame.targetOpenScreenRect = Rect(tl, br)
+        dockPortalFrame.targetCorner = if (mode == PlayerContentMode.Normal) HERO_CORNER else HEADER_CORNER
+        dock?.targetReady = true
+        expansionController?.laidOut = true
+    }
+
+    val rootTouchModifier = if (!isClosingNow) {
+        Modifier.clickable(
+            interactionSource = remember { MutableInteractionSource() },
+            indication = null,
+            onClick = {}, // Prevent click leak to MiniPlayer/background when expanded
+        )
+    } else {
+        Modifier
+    }
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
+            .testTag("expanded_player_root")
+            .onGloballyPositioned { coords ->
+                dockPortalFrame.rootCoords = coords
+                if (!hasPortalDock) {
+                    expansionController?.laidOut = true
+                }
+            }
+            .then(rootTouchModifier)
             .nestedScroll(nestedScrollConnection)
+            .drawWithContent {
+                drawContent()
+                val t = openProvider()
+                if (hasPortalDock && t > 0f && t < 1f && dockPortalFrame.active) {
+                    translate(dockPortalFrame.portalLeft, dockPortalFrame.portalTop) {
+                        scale(dockPortalFrame.portalScaleX, dockPortalFrame.portalScaleY, pivot = Offset.Zero) {
+                            drawLayer(sleeveLayer)
+                        }
+                    }
+                }
+            }
             .graphicsLayer {
-                translationY = dismissOffsetY.value
-                alpha = dismissAlpha
+                if (!hasExternalMotion) {
+                    translationY = dismissOffsetY.value
+                    alpha = dismissAlpha
+                } else if (reduceAnimation && isClosingNow) {
+                    alpha = 0f
+                }
             }
     ) {
         val screenHeight = maxHeight
-        val screenWidthPx = with(density) { maxWidth.toPx() }
-
-        // --- Background ---
-        PlayerBackground(
-            coverArtPath = song.coverArtPath,
-            dominantColor = coverColors.dominant
+        val controlsSlideTravelPx = with(density) { 84.dp.toPx() }
+        val compactPanelSlideTravelPx = with(density) { 72.dp.toPx() }
+        val glassState = LocalLiquidGlassState.current
+        val paintPlayerBackdrop: androidx.compose.ui.graphics.drawscope.ContentDrawScope.() -> Unit =
+            remember {
+                {
+                    drawRect(Color(0xFF0A0A0E))
+                    drawContent()
+                }
+            }
+        val playerBackdrop = rememberOptionalLayerBackdrop(
+            enabled = glassState.usesBackdropCapture,
+            onDraw = paintPlayerBackdrop,
         )
 
-        // Dark overlay for text readability
+        // --- Background (fades smoothly from openFraction; never jumps abruptly) ---
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer { alpha = 0.3f }
-                .then(
-                    Modifier.drawBehind {
+                .graphicsLayer {
+                    val t = openProvider()
+                    alpha = t
+                }
+                .optionalLayerBackdrop(playerBackdrop)
+        ) {
+            PlayerBackground(
+                coverArtPath = song.coverArtPath ?: song.artworkUrl,
+                dominantColor = coverColors.dominant,
+                fallbackUrl = song.artworkUrl,
+                coverSource = song.coverSource,
+                playerTheme = playerTheme,
+                trackKey = song.id,
+                isNormalMode = renderedMode == PlayerContentMode.Normal,
+            )
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = 0.3f }
+                    .drawBehind {
                         drawRect(Color.Black)
                     }
-                )
-        )
+            )
+        }
 
         // ========== MAIN CONTENT LAYOUT ==========
-        // The entire player is one unified Column. The `transitionProgress`
-        // controls how much the artwork shrinks and where content appears.
-
-        val tp = transitionProgress.value // shorthand
-
-        // How far the sleeve has travelled toward being the compact header.
-        // Only ever read by the normal layout, which is the one that owns the
-        // artwork while it moves — so it is the raw progress and nothing else.
+        val tp = transitionProgress.value
         val collapse = tp
 
+        CompositionLocalProvider(LocalLiquidGlassBackdrop provides playerBackdrop) {
         Column(
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val t = openProvider()
+                    // Keep alpha at DOCK_FADE_FLOOR while open > 0 so Compose still lays out
+                    // and records the target artwork into sleeveLayer right until arrival.
+                    val fade = ((t - 0.12f) / 0.88f).coerceIn(0f, 1f)
+                    alpha = when {
+                        t <= 0f -> 0f
+                        t < 1f -> fade.coerceAtLeast(DOCK_FADE_FLOOR)
+                        else -> 1f
+                    }
+                }
         ) {
             // ===== NORMAL MODE (transitionProgress ≈ 0f) =====
             if (renderedMode == PlayerContentMode.Normal) {
@@ -664,13 +1061,9 @@ fun ExpandedPlayer(
                     isDragging = isDragging,
                     isFavorite = isFavorite,
                     isTrackLoading = isTrackLoading,
-                    progress = progress,
-                    currentTimeMs = currentTimeMs,
-                    durationMs = durationMs,
                     currentLyrics = currentLyrics,
                     isLyricsLoading = isLyricsLoading,
                     contentMode = contentMode,
-                    artistInfos = artistInfos,
                     trackCredits = trackCredits,
                     audioFormat = playerViewModel.audioFormat.collectAsState().value,
                     isUpgradedStream = isUpgradedStream,
@@ -678,7 +1071,8 @@ fun ExpandedPlayer(
                     sourceLabel = sourceLabel,
                     screenHeight = screenHeight,
                     onSeek = { newProgress ->
-                        playerViewModel.seekTo((newProgress * durationMs).toLong())
+                        playerViewModel.seekTo((newProgress * playerViewModel.durationMs.value).toLong())
+                        seekGeneration++
                     },
                     onDragStart = { isDragging = true },
                     onDragEnd = { isDragging = false },
@@ -694,25 +1088,25 @@ fun ExpandedPlayer(
                     onClickTitle = { showSongInfo = true },
                     onClickArtist = { openArtistOf(song) },
                     onClickAlbum = { openAlbumOf(song) },
+                    openFractionProvider = openProvider,
+                    controlsSlideTravelPx = controlsSlideTravelPx,
+                    portalScaleProvider = portalScaleProvider,
+                    shouldRecordPortal = isPortalActive,
+                    shouldHideInPlaceWhenCollapsed = shouldHideArtAtRestZero,
+                    onReportOpenArtCoords = { coords -> reportModeArtCoords(PlayerContentMode.Normal, coords) },
+                    onRecordArtContent = recordArtContent,
+                    reduceAnimation = reduceAnimation,
+                    currentSheetOffsetPx = currentSheetOffset,
+                    allowHeroCollapseGesture = !isAnyOverlayOpen && !isDragging,
+                    onCollapseDragStart = ::startSheetCollapseIfNeeded,
+                    onCollapseDrag = ::followCollapseDrag,
+                    onCollapseGestureEnd = ::endCollapseGesture,
+                    onCollapseGestureCancel = ::cancelCollapseGesture,
                     onOpenLyrics = {
-                        // Open the lyrics page immediately. The page has
-                        // something honest to show for every state now —
-                        // cached lyrics, a skeleton while a lookup is in
-                        // flight, or a "none available" message. Waiting here
-                        // until lyrics existed is what made tapping Lyrics feel
-                        // like nothing happened on a slow lookup.
-                        contentMode = PlayerContentMode.Lyrics
+                        setContentMode(PlayerContentMode.Lyrics)
                     },
                     onOpenQueue = {
-                        contentMode = PlayerContentMode.Queue
-                    },
-                    onArtistClick = { artistName ->
-                        onDismiss()
-                        onNavigateToArtist(artistName)
-                    },
-                    onSeeMoreArtist = { artistName ->
-                        selectedBioArtist = artistName
-                        showBiographySheet = true
+                        setContentMode(PlayerContentMode.Queue)
                     },
                     onShowAllCredits = { showCreditsSheet = true },
                     playerViewModel = playerViewModel
@@ -726,10 +1120,8 @@ fun ExpandedPlayer(
                     contentMode = contentMode,
                     coverColors = coverColors,
                     isPlaying = isPlaying,
+                    isTrackLoading = isTrackLoading,
                     isFavorite = isFavorite,
-                    progress = progress,
-                    currentTimeMs = currentTimeMs,
-                    durationMs = durationMs,
                     currentLyrics = currentLyrics,
                     isLyricsLoading = isLyricsLoading,
                     controlsAlpha = controlsAlpha,
@@ -744,14 +1136,16 @@ fun ExpandedPlayer(
                     onUserInteraction = { onUserInteraction() },
                     onSeek = { newProgress ->
                         onUserInteraction()
-                        playerViewModel.seekTo((newProgress * durationMs).toLong())
+                        playerViewModel.seekTo((newProgress * playerViewModel.durationMs.value).toLong())
+                        seekGeneration++
                     },
                     onSeekLyrics = { seekMs ->
                         onUserInteraction()
                         // Ensure we don't seek exactly to the end of the song, which causes it to skip to the next track.
                         // Leave a 500ms buffer before the end.
-                        val safeSeekMs = seekMs.coerceAtMost(maxOf(0L, durationMs - 500L))
+                        val safeSeekMs = seekMs.coerceAtMost(maxOf(0L, playerViewModel.durationMs.value - 500L))
                         playerViewModel.seekTo(safeSeekMs)
+                        seekGeneration++
                     },
                     onDragStart = {
                         onUserInteraction()
@@ -778,6 +1172,7 @@ fun ExpandedPlayer(
                         val msg = if (isFavorite) "Removed from Liked Songs" else "Added to Liked Songs"
                         scope.launch { snackbarHostState.showSnackbar(msg) }
                     },
+                    onCompactArtistClick = { openArtistOf(song) },
                     onMoreClick = {
                         onUserInteraction()
                         showSongMenu = true
@@ -785,32 +1180,46 @@ fun ExpandedPlayer(
                     onOpenLyrics = {
                         onUserInteraction()
                         if (contentMode == PlayerContentMode.Lyrics) {
-                            contentMode = PlayerContentMode.Normal
+                            setContentMode(PlayerContentMode.Normal)
                         } else if (currentLyrics != null || isLyricsLoading) {
-                            contentMode = PlayerContentMode.Lyrics
+                            setContentMode(PlayerContentMode.Lyrics)
                         }
                     },
                     onOpenQueue = {
                         onUserInteraction()
                         if (contentMode == PlayerContentMode.Queue) {
-                            contentMode = PlayerContentMode.Normal
+                            setContentMode(PlayerContentMode.Normal)
                         } else {
-                            contentMode = PlayerContentMode.Queue
+                            setContentMode(PlayerContentMode.Queue)
                         }
                     },
                     syncOffset = currentLyrics?.offsetMs ?: 0L,
                     animateWordFill = animateWordFill,
                     reduceAnimation = reduceAnimation,
+                    currentSheetOffsetPx = currentSheetOffset,
+                    openFractionProvider = openProvider,
+                    panelSlideTravelPx = compactPanelSlideTravelPx,
+                    shouldRecordPortal = isPortalActive,
+                    shouldHideInPlaceWhenCollapsed = shouldHideArtAtRestZero,
+                    onReportCompactArtCoords = { coords -> reportModeArtCoords(contentMode, coords) },
+                    onRecordArtContent = recordArtContent,
+                    onCollapseDragStart = ::startSheetCollapseIfNeeded,
                     onCollapseDrag = ::followCollapseDrag,
                     onCollapseGestureEnd = ::endCollapseGesture,
+                    onCollapseGestureCancel = ::cancelCollapseGesture,
+                    allowHeaderGesture = !isAnyOverlayOpen,
                     playerViewModel = playerViewModel
                 )
             }
+        }
         }
 
         // ========== OVERLAYS (unchanged) ==========
 
         if (showSongMenu) {
+            val menuPolicy = remember(song, librarySongIds) {
+                com.gratia.music.data.model.SongActionRules.menuPolicy(song, librarySongIds)
+            }
             SongMenuSheet(
                 song = song,
                 isFavorite = isFavorite,
@@ -819,6 +1228,7 @@ fun ExpandedPlayer(
                 showPlayNextAndFavorite = false,
                 downloadState = playerViewModel.downloadStateFor(song),
                 onDownload = { playerViewModel.downloadSong(song) },
+                onCancelDownload = { playerViewModel.cancelDownload(song) },
                 onRemoveDownload = { playerViewModel.removeDownload(song) },
                 onDismiss = { showSongMenu = false },
                 onPlayNext = {
@@ -850,6 +1260,22 @@ fun ExpandedPlayer(
                     }
                 } else null,
                 hasLyrics = currentLyrics != null,
+                isRefreshingLyrics = isLyricsRefreshing,
+                onRefreshLyrics = {
+                    scope.launch {
+                        when (val result = playerViewModel.refreshCurrentLyrics()) {
+                            is com.gratia.music.lyrics.LyricsManager.ExplicitRefreshResult.InProgress -> Unit
+                            is com.gratia.music.lyrics.LyricsManager.ExplicitRefreshResult.Refreshed ->
+                                snackbarHostState.showSnackbar("Lyrics refreshed from ${result.providerName}.")
+                            is com.gratia.music.lyrics.LyricsManager.ExplicitRefreshResult.NoNewLyrics ->
+                                snackbarHostState.showSnackbar("No new lyrics found. Existing lyrics kept.")
+                            is com.gratia.music.lyrics.LyricsManager.ExplicitRefreshResult.Offline ->
+                                snackbarHostState.showSnackbar("Connect to the internet to refresh lyrics.")
+                            is com.gratia.music.lyrics.LyricsManager.ExplicitRefreshResult.Failed ->
+                                snackbarHostState.showSnackbar("Couldn't refresh lyrics. Try again.")
+                        }
+                    }
+                },
                 onEditLyrics = {
                     showLyricsEditor = true
                 },
@@ -863,10 +1289,19 @@ fun ExpandedPlayer(
                     onNavigateToEqualizer()
                 },
                 onOpenLyricsTiming = { showLyricsTiming = true },
-                onDelete = {
-                    showSongMenu = false
-                    showDeleteConfirm = true
-                }
+                onAddToLibrary = if (menuPolicy.showAddToLibrary) {
+                    {
+                        playerViewModel.addToLibrary(song)
+                        scope.launch { snackbarHostState.showSnackbar("Added '${song.title}' to Library") }
+                    }
+                } else null,
+                deleteLabel = menuPolicy.libraryRemovalLabel ?: "Remove from Library",
+                onDelete = if (menuPolicy.showLibraryRemoval) {
+                    {
+                        showSongMenu = false
+                        showDeleteConfirm = true
+                    }
+                } else null
             )
         }
 
@@ -886,8 +1321,10 @@ fun ExpandedPlayer(
         }
 
         if (showSongInfo) {
+            val activeDurationMs by playerViewModel.durationMs.collectAsState()
             SongInfoDialog(
                 song = song,
+                durationMsOverride = activeDurationMs.takeIf { it > 0L },
                 onDismiss = { showSongInfo = false }
             )
         }
@@ -900,11 +1337,14 @@ fun ExpandedPlayer(
         }
 
         if (showDeleteConfirm) {
+            val menuPolicy = remember(song, librarySongIds) {
+                com.gratia.music.data.model.SongActionRules.menuPolicy(song, librarySongIds)
+            }
             androidx.compose.material3.AlertDialog(
                 onDismissRequest = { showDeleteConfirm = false },
                 title = {
                     androidx.compose.material3.Text(
-                        text = "Delete Song",
+                        text = menuPolicy.removalConfirmTitle.ifBlank { "Remove from Library" },
                         fontFamily = com.gratia.music.ui.theme.SpaceGrotesk,
                         fontWeight = FontWeight.Bold,
                         color = GratiaTheme.colors.textPrimary
@@ -912,7 +1352,7 @@ fun ExpandedPlayer(
                 },
                 text = {
                     androidx.compose.material3.Text(
-                        text = "Are you sure you want to delete '${song.title}' from your library?",
+                        text = menuPolicy.removalConfirmBody.ifBlank { "Remove '${song.title}' from your library?" },
                         fontFamily = com.gratia.music.ui.theme.Inter,
                         color = GratiaTheme.colors.textSecondary
                     )
@@ -921,14 +1361,11 @@ fun ExpandedPlayer(
                     androidx.compose.material3.TextButton(
                         onClick = {
                             showDeleteConfirm = false
-                            val appContext = context.applicationContext
-                            playerViewModel.deleteSong(song) {
-                                // Do nothing on disk to prevent SecurityExceptions on Android 10+.
-                                // Deleting from the database is sufficient to hide it from the library.
-                            }
+                            val removedMessage = menuPolicy.removalDoneMessage.ifBlank { "Removed from Library" }
+                            playerViewModel.deleteSong(song)
                             scope.launch {
                                 val result = snackbarHostState.showSnackbar(
-                                    message = "Song deleted",
+                                    message = removedMessage,
                                     actionLabel = "Undo",
                                     duration = androidx.compose.material3.SnackbarDuration.Short
                                 )
@@ -939,7 +1376,7 @@ fun ExpandedPlayer(
                         },
                         colors = androidx.compose.material3.ButtonDefaults.textButtonColors(contentColor = GratiaTheme.colors.error)
                     ) {
-                        androidx.compose.material3.Text("Delete", fontFamily = com.gratia.music.ui.theme.Inter, fontWeight = FontWeight.SemiBold)
+                        androidx.compose.material3.Text("Remove", fontFamily = com.gratia.music.ui.theme.Inter, fontWeight = FontWeight.SemiBold)
                     }
                 },
                 dismissButton = {
@@ -950,7 +1387,7 @@ fun ExpandedPlayer(
                         androidx.compose.material3.Text("Cancel", fontFamily = com.gratia.music.ui.theme.Inter)
                     }
                 },
-                containerColor = GratiaTheme.colors.surface
+                containerColor = LiquidGlassOverlayContainerColor(GratiaTheme.colors.surface)
             )
         }
 
@@ -960,11 +1397,30 @@ fun ExpandedPlayer(
                 artists = multipleArtistsList,
                 onArtistClick = { artistName ->
                     showMultipleArtistSelector = false
-                    onDismiss()
-                    onNavigateToArtist(artistName)
+                    handleArtistOutcome(ArtistClickResolver.resolveFromPicker(song, artistName))
                 },
                 onDismissRequest = { showMultipleArtistSelector = false }
             )
+        }
+
+        // --- Full Credits Sheet ---
+        if (showCreditsSheet && trackCredits.isNotEmpty()) {
+            val sheetCredits = remember(trackCredits) {
+                trackCredits.mapNotNull { contributor ->
+                    val roles = contributor.role.split("•")
+                        .map { it.trim() }
+                        .filter { it.isNotBlank() }
+                    if (contributor.name.isBlank() || roles.isEmpty()) null
+                    else com.gratia.music.ui.components.CreditPerson(contributor.name, roles, contributor.pictureUrl)
+                }
+            }
+            if (sheetCredits.isNotEmpty()) {
+                com.gratia.music.ui.components.CreditsSheet(
+                    credits = sheetCredits,
+                    sources = trackCreditSources,
+                    onDismiss = { showCreditsSheet = false },
+                )
+            }
         }
 
         // --- Lyrics Editor Sheet (opened directly from three-dot menu) ---
@@ -988,27 +1444,33 @@ fun ExpandedPlayer(
                 }
             )
         }
-
-        // --- Artist Info Full Screen Layer ---
-        androidx.compose.animation.AnimatedVisibility(
-            visible = showBiographySheet,
-            enter = androidx.compose.animation.slideInVertically(
-                initialOffsetY = { it },
-                animationSpec = GratiaTheme.motion.springStandard()
-            ) + androidx.compose.animation.fadeIn(),
-            exit = androidx.compose.animation.slideOutVertically(
-                targetOffsetY = { it },
-                animationSpec = androidx.compose.animation.core.tween(GratiaTheme.motion.normal, easing = GratiaTheme.motion.standardEasing)
-            ) + androidx.compose.animation.fadeOut()
-        ) {
-            com.gratia.music.ui.components.ArtistInfoScreen(
-                artistName = selectedBioArtist,
-                artistInfo = artistInfos.values.firstOrNull { it?.name.equals(selectedBioArtist, ignoreCase = true) } ?: artistInfos[selectedBioArtist],
-                trackCredits = trackCredits,
-                onDismiss = { showBiographySheet = false }
-            )
-        }
     }
+}
+
+// Isolated playback progress slot so position ticks only recompose the seek bar,
+// avoiding 5Hz recomposition of the hero artwork pager, background, and track credits.
+@Composable
+private fun PlayerProgressSlot(
+    playerViewModel: PlayerViewModel,
+    isTrackLoading: Boolean,
+    onSeek: (Float) -> Unit,
+    onDragStart: () -> Unit,
+    onDragEnd: () -> Unit,
+) {
+    val currentTimeMs by playerViewModel.currentTimeMs.collectAsState()
+    val durationMs by playerViewModel.durationMs.collectAsState()
+    val progress = if (durationMs > 0L) {
+        (currentTimeMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+
+    GratiaProgressBar(
+        progress = if (isTrackLoading) 0f else progress,
+        currentTimeMs = if (isTrackLoading) 0L else currentTimeMs,
+        durationMs = if (isTrackLoading) 0L else durationMs,
+        onSeek = onSeek,
+        onDragStart = onDragStart,
+        onDragEnd = onDragEnd,
+    )
 }
 
 // =============================================================================
@@ -1024,13 +1486,9 @@ private fun NormalModeContent(
     isDragging: Boolean,
     isFavorite: Boolean,
     isTrackLoading: Boolean,
-    progress: Float,
-    currentTimeMs: Long,
-    durationMs: Long,
     currentLyrics: com.gratia.music.data.model.LyricsEntity?,
     isLyricsLoading: Boolean,
     contentMode: PlayerContentMode,
-    artistInfos: Map<String, com.gratia.music.data.repository.ArtistInfo?>,
     trackCredits: List<com.gratia.music.data.repository.ContributorInfo>,
     audioFormat: com.gratia.music.player.AudioFormatInfo?,
     isUpgradedStream: Boolean,
@@ -1050,10 +1508,22 @@ private fun NormalModeContent(
     onClickAlbum: () -> Unit,
     onOpenLyrics: () -> Unit,
     onOpenQueue: () -> Unit,
-    onArtistClick: (String) -> Unit,
-    onSeeMoreArtist: (String) -> Unit,
     onShowAllCredits: () -> Unit,
-    playerViewModel: PlayerViewModel
+    playerViewModel: PlayerViewModel,
+    openFractionProvider: () -> Float = { 1f },
+    controlsSlideTravelPx: Float = 0f,
+    portalScaleProvider: () -> Float = { 1f },
+    shouldRecordPortal: () -> Boolean = { false },
+    shouldHideInPlaceWhenCollapsed: () -> Boolean = { false },
+    onReportOpenArtCoords: (LayoutCoordinates) -> Unit = {},
+    onRecordArtContent: (ContentDrawScope.(() -> Unit) -> Unit)? = null,
+    reduceAnimation: Boolean = false,
+    currentSheetOffsetPx: () -> Float = { 0f },
+    allowHeroCollapseGesture: Boolean = true,
+    onCollapseDragStart: () -> Unit = {},
+    onCollapseDrag: (Float) -> Unit = {},
+    onCollapseGestureEnd: (Float) -> Unit = {},
+    onCollapseGestureCancel: () -> Unit = {},
 ) {
     val scrollState = rememberScrollState()
     // The session's real origin — not the current song's album, which is what
@@ -1063,19 +1533,28 @@ private fun NormalModeContent(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(scrollState)
+            .verticalScroll(scrollState, enabled = scrollState.maxValue > 0)
     ) {
-        // Main player container — fills one screen height
+        // Main player container — fills one screen height and owns downward swipe-to-collapse
+        // across the entire surface (hero artwork, title/artist area, and control gutters).
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(screenHeight)
+                .expandedHeaderCollapseGesture(
+                    enabled = allowHeroCollapseGesture && scrollState.value == 0,
+                    currentOffsetPx = currentSheetOffsetPx,
+                    onStart = onCollapseDragStart,
+                    onDelta = onCollapseDrag,
+                    onEnd = onCollapseGestureEnd,
+                    onCancel = onCollapseGestureCancel,
+                )
         ) {
             // --- Hero Artwork area with HorizontalPager ---
             val queue by playerViewModel.queue.collectAsState()
-            val currentIndex = remember(queue, song.id) {
-                val idx = playerViewModel.playerManager.currentQueueIndex
-                if (idx in queue.indices && queue[idx].id == song.id) idx
+            val observedQueueIndex by playerViewModel.currentQueueIndex.collectAsState()
+            val currentIndex = remember(queue, song.id, observedQueueIndex) {
+                if (observedQueueIndex in queue.indices && queue[observedQueueIndex].id == song.id) observedQueueIndex
                 else queue.indexOfFirst { it.id == song.id }.coerceAtLeast(0)
             }
             
@@ -1095,23 +1574,28 @@ private fun NormalModeContent(
 
             // Sync Player -> Pager (when song changes externally e.g. next/prev buttons)
             LaunchedEffect(currentIndex, queue.size) {
-                if (currentIndex != pagerState.currentPage && currentIndex in queue.indices) {
+                if (currentIndex != pagerState.currentPage && currentIndex in queue.indices && !isDragged) {
                     userInitiatedSwipe = false
-                    pagerState.animateScrollToPage(
-                        page = currentIndex,
-                        animationSpec = tween(300)
-                    )
+                    if (kotlin.math.abs(currentIndex - pagerState.currentPage) > 2) {
+                        pagerState.scrollToPage(currentIndex)
+                    } else {
+                        pagerState.animateScrollToPage(
+                            page = currentIndex,
+                            animationSpec = tween(260)
+                        )
+                    }
                 }
             }
 
             // Sync Pager -> Player ONLY when user commits a manual swipe gesture
-            LaunchedEffect(pagerState.isScrollInProgress) {
-                if (!pagerState.isScrollInProgress && userInitiatedSwipe) {
-                    userInitiatedSwipe = false
-                    val settledPage = pagerState.currentPage
-                    val actualCurrentIndex = playerViewModel.playerManager.currentQueueIndex
-                    if (settledPage != actualCurrentIndex && settledPage in queue.indices) {
-                        playerViewModel.playFromQueue(settledPage)
+            LaunchedEffect(pagerState) {
+                snapshotFlow { pagerState.isScrollInProgress to pagerState.settledPage }.collect { (scrolling, settledPage) ->
+                    if (!scrolling && userInitiatedSwipe) {
+                        userInitiatedSwipe = false
+                        val actualCurrentIndex = playerViewModel.playerManager.currentQueueIndex
+                        if (settledPage != actualCurrentIndex && settledPage in queue.indices) {
+                            playerViewModel.playFromQueue(settledPage)
+                        }
                     }
                 }
             }
@@ -1137,7 +1621,8 @@ private fun NormalModeContent(
                     // mid-collapse it would be fighting the same square for the
                     // same pixels. The gesture is worth nothing for the 420ms it
                     // is unavailable.
-                    userScrollEnabled = collapse < 0.01f
+                    userScrollEnabled = collapse < 0.01f && queue.size > 1,
+                    beyondViewportPageCount = if (queue.size > 1) 1 else 0
                 ) { page ->
                     val pageSong = queue.getOrNull(page) ?: song
                     val isCurrentPage = page == pagerState.currentPage
@@ -1155,18 +1640,15 @@ private fun NormalModeContent(
                             .graphicsLayer {
                                 scaleX = scale
                                 scaleY = scale
+                                if (!isCurrentPage) {
+                                    val t = openFractionProvider()
+                                    alpha = if (t < 1f) ((t - 0.35f) / 0.65f).coerceIn(0f, 1f) else 1f
+                                }
                             }
                     ) {
                         Spacer(Modifier.statusBarsPadding())
-                        // The sleeve, driven by the same fraction that collapses
-                        // it into the compact header. Only the current page is
-                        // asked to travel: the neighbours sit at the edges at a
-                        // fraction of their scale, and shrinking those toward
-                        // the top-left corner as well would read as the whole
-                        // carousel folding rather than one piece of artwork
-                        // leaving.
                         CollapsingArtwork(
-                            coverArtPath = pageSong.coverArtPath,
+                            coverArtPath = pageSong.coverArtPath ?: pageSong.artworkUrl,
                             title = pageSong.title,
                             artist = pageSong.artist,
                             isPlaying = isCurrentPage && isPlaying,
@@ -1174,39 +1656,59 @@ private fun NormalModeContent(
                             collapse = if (isCurrentPage) collapse else 0f,
                             isFavorite = isFavorite && isCurrentPage,
                             onToggleFavorite = onToggleFavorite,
-                            onMoreClick = onMoreClick
+                            onMoreClick = onMoreClick,
+                            fallbackUrl = pageSong.artworkUrl,
+                            coverSource = pageSong.coverSource,
+                            isCurrentPage = isCurrentPage,
+                            dockOpenFractionProvider = openFractionProvider,
+                            portalScaleProvider = portalScaleProvider,
+                            shouldRecordPortal = shouldRecordPortal,
+                            shouldHideInPlaceWhenCollapsed = shouldHideInPlaceWhenCollapsed,
+                            onReportOpenArtCoords = onReportOpenArtCoords,
+                            onRecordArtContent = onRecordArtContent,
                         )
                     }
                 }
             }
 
-            // Everything below the artwork leaves as it collapses: the panel that
-            // replaces it is already drawing its own copy of the credits and its
-            // own controls, and two of each on screen at once — however faint —
-            // is the seam the handover exists to hide.
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .graphicsLayer { alpha = 1f - collapse }
+                    .graphicsLayer {
+                        val t = openFractionProvider()
+                        val chromeReveal = if (t < 1f) ((t - 0.2f) / 0.8f).coerceIn(0f, 1f) else 1f
+                        alpha = chromeReveal
+                        translationY = (1f - t) * controlsSlideTravelPx
+                    }
             ) {
 
             // --- Song Info + Favorite + Menu ---
-            PlayerHeader(
-                title = song.title,
-                artist = song.artist,
-                album = song.album,
-                isFavorite = isFavorite,
-                playingFrom = com.gratia.music.player.playbackContextLabel(playbackOrigin) ?: "GRATIA",
-                onClickTitle = onClickTitle,
-                onClickArtist = onClickArtist,
-                onClickAlbum = onClickAlbum,
-                onToggleFavorite = onToggleFavorite,
-                onMoreClick = onMoreClick,
-                audioFormatInfo = audioFormat,
-                isUpgradedStream = isUpgradedStream,
-                isUpgradeOptimizing = isUpgradeOptimizing,
-                sourceLabel = sourceLabel
-            )
+            // Fade the large title block out as CompactHeaderCredits fades in above, while
+            // keeping playback controls visible in place so Normal <-> Lyrics/Queue never
+            // leaves a blank bottom area mid-transition.
+            Box(
+                modifier = Modifier.graphicsLayer {
+                    alpha = (1f - collapse * 2.2f).coerceIn(0f, 1f)
+                }
+            ) {
+                PlayerHeader(
+                    title = song.title,
+                    artist = song.artist,
+                    album = song.album,
+                    isFavorite = isFavorite,
+                    playingFrom = com.gratia.music.player.playbackContextLabel(playbackOrigin) ?: "GRATIA",
+                    onClickTitle = onClickTitle,
+                    onClickArtist = onClickArtist,
+                    onClickAlbum = onClickAlbum,
+                    onToggleFavorite = onToggleFavorite,
+                    onMoreClick = onMoreClick,
+                    audioFormatInfo = audioFormat,
+                    isUpgradedStream = isUpgradedStream,
+                    isUpgradeOptimizing = isUpgradeOptimizing,
+                    sourceLabel = sourceLabel,
+                    isPlaying = isPlaying && !reduceAnimation,
+                )
+            }
 
             Spacer(Modifier.height(GratiaTheme.spacing.mediumLarge))
 
@@ -1214,13 +1716,12 @@ private fun NormalModeContent(
             // While the chosen track is resolving there is no position to
             // scrub — the bar shows the pre-playback state rather than moving
             // as though audio were already running (spec 52).
-            GratiaProgressBar(
-                progress = if (isTrackLoading) 0f else progress,
-                currentTimeMs = if (isTrackLoading) 0L else currentTimeMs,
-                durationMs = if (isTrackLoading) 0L else durationMs,
+            PlayerProgressSlot(
+                playerViewModel = playerViewModel,
+                isTrackLoading = isTrackLoading,
                 onSeek = onSeek,
                 onDragStart = onDragStart,
-                onDragEnd = onDragEnd
+                onDragEnd = onDragEnd,
             )
 
             Spacer(Modifier.height(GratiaTheme.spacing.small))
@@ -1232,7 +1733,8 @@ private fun NormalModeContent(
                 onPrevious = onPrevious,
                 onNext = onNext,
                 glowColor = coverColors.vibrant,
-                isLoading = isTrackLoading
+                isLoading = isTrackLoading,
+                reduceAnimation = reduceAnimation,
             )
 
             Spacer(Modifier.height(GratiaTheme.spacing.mediumLarge))
@@ -1254,34 +1756,15 @@ private fun NormalModeContent(
             }
         }
 
-        // --- About the Artist (scrollable below player) ---
-        if (artistInfos.isNotEmpty()) {
-            com.gratia.music.ui.components.AboutTheArtistCard(
-                artistInfos = artistInfos,
-                onArtistClick = onArtistClick,
-                onSeeMoreClick = onSeeMoreArtist,
-                modifier = Modifier.padding(vertical = 16.dp)
-            )
-        }
-
-        // --- Credits (scrollable below player) ---
-        val credits = remember(song, artistInfos) {
-            val list = mutableListOf<com.gratia.music.ui.components.CreditPerson>()
-            val mainArtists = com.gratia.music.utils.ArtistParser.parseArtists(song.artist)
-            mainArtists.forEach { name ->
-                list.add(com.gratia.music.ui.components.CreditPerson(name, listOf("Main Artist")))
+        // --- Credits (scrollable below player; verified contributors only, never synthesized) ---
+        val credits = remember(trackCredits) {
+            trackCredits.mapNotNull { contributor ->
+                val roles = contributor.role.split("•")
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                if (contributor.name.isBlank() || roles.isEmpty()) null
+                else com.gratia.music.ui.components.CreditPerson(contributor.name, roles, contributor.pictureUrl)
             }
-            val composers = com.gratia.music.utils.ArtistParser.parseArtists(song.composer)
-            composers.forEach { name ->
-                val existing = list.find { it.name.equals(name, ignoreCase = true) }
-                if (existing != null) {
-                    list.remove(existing)
-                    list.add(existing.copy(roles = existing.roles + "Composer"))
-                } else {
-                    list.add(com.gratia.music.ui.components.CreditPerson(name, listOf("Composer")))
-                }
-            }
-            list
         }
 
         if (credits.isNotEmpty()) {
@@ -1306,10 +1789,8 @@ private fun ContentModeLayout(
     contentMode: PlayerContentMode,
     coverColors: CoverColorCache.CoverColors,
     isPlaying: Boolean,
+    isTrackLoading: Boolean,
     isFavorite: Boolean,
-    progress: Float,
-    currentTimeMs: Long,
-    durationMs: Long,
     currentLyrics: com.gratia.music.data.model.LyricsEntity?,
     isLyricsLoading: Boolean,
     controlsAlpha: Float,
@@ -1330,71 +1811,104 @@ private fun ContentModeLayout(
     onPrevious: () -> Unit,
     onNext: () -> Unit,
     onToggleFavorite: () -> Unit,
+    onCompactArtistClick: () -> Unit,
     onMoreClick: () -> Unit,
     onOpenLyrics: () -> Unit,
     onOpenQueue: () -> Unit,
     syncOffset: Long,
     animateWordFill: Boolean = true,
     reduceAnimation: Boolean = false,
+    currentSheetOffsetPx: () -> Float = { 0f },
+    openFractionProvider: () -> Float = { 1f },
+    panelSlideTravelPx: Float = 0f,
+    shouldRecordPortal: () -> Boolean = { false },
+    shouldHideInPlaceWhenCollapsed: () -> Boolean = { false },
+    onReportCompactArtCoords: (LayoutCoordinates) -> Unit = {},
+    onRecordArtContent: (ContentDrawScope.(() -> Unit) -> Unit)? = null,
+    onCollapseDragStart: () -> Unit = {},
     onCollapseDrag: (Float) -> Unit = {},
     onCollapseGestureEnd: (Float) -> Unit = {},
+    onCollapseGestureCancel: () -> Unit = {},
+    allowHeaderGesture: Boolean = true,
     playerViewModel: PlayerViewModel
 ) {
-    // This screen is only composed once the artwork has finished collapsing, so
-    // "arrived" is simply "mounted" — and the fade it drives is what stops the
-    // panel from appearing fully formed the instant the collapse ends.
-    var panelsSettled by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { panelsSettled = true }
-    val panelAlpha by animateFloatAsState(
-        targetValue = if (panelsSettled) 1f else 0f,
-        animationSpec = if (reduceAnimation) {
-            androidx.compose.animation.core.snap()
+    // Animate panel visibility purely on the render layer once mounted so Queue/Lyrics
+    // content appears promptly without a composition delay.
+    val panelAlpha = remember { Animatable(if (reduceAnimation) 1f else 0.25f) }
+    LaunchedEffect(reduceAnimation) {
+        if (reduceAnimation) {
+            panelAlpha.snapTo(1f)
         } else {
-            tween(
-                durationMillis = PANEL_FADE_MS,
-                easing = androidx.compose.animation.core.FastOutSlowInEasing
+            panelAlpha.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = PANEL_FADE_MS,
+                    easing = androidx.compose.animation.core.FastOutSlowInEasing
+                )
             )
-        },
-        label = "panelFade"
-    )
+        }
+    }
 
     Column(
         modifier = Modifier.fillMaxSize()
     ) {
-        Spacer(Modifier.statusBarsPadding())
-
-        // --- Drag handle ---------------------------------------------------
-        // The visible affordance for "pull down to collapse", and the *owner*
-        // of that gesture — not a decoration on top of it. Only this area
-        // translates a downward drag into a dismissal; the lyrics below own
-        // their own vertical scrolling and never speak for the player.
-        //
-        // The touch target is deliberately taller than the 4dp pill: a gesture
-        // that leaves the screen should be grabbable, not threaded. Velocity is
-        // smoothed across the drag so a release reads as a fling only when the
-        // whole gesture was moving, not on the strength of one fast frame.
-        PlayerCollapseHandle(
-            onDragDelta = onCollapseDrag,
-            onGestureEnd = onCollapseGestureEnd,
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        // --- Compact header (always visible, dims in fullscreen lyrics) ---
-        // In fullscreen mode: header dims to 40% alpha but stays visible
-        // so the user always knows what song is playing
-        Box(
-            modifier = Modifier.graphicsLayer {
-                alpha = headerAlpha
-            }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .expandedHeaderCollapseGesture(
+                    enabled = allowHeaderGesture,
+                    currentOffsetPx = currentSheetOffsetPx,
+                    onStart = onCollapseDragStart,
+                    onDelta = onCollapseDrag,
+                    onEnd = onCollapseGestureEnd,
+                    onCancel = onCollapseGestureCancel,
+                )
         ) {
-            CompactPlayerHeader(
-                coverArtPath = song.coverArtPath,
-                title = song.title,
-                artist = song.artist,
-                isFavorite = isFavorite,
-                onToggleFavorite = onToggleFavorite,
-                onMoreClick = onMoreClick
+            Spacer(Modifier.statusBarsPadding())
+
+            // --- Drag handle ---
+            PlayerCollapseHandle(
+                onDragStart = onCollapseDragStart,
+                onDragDelta = onCollapseDrag,
+                onGestureEnd = onCollapseGestureEnd,
+                onGestureCancel = onCollapseGestureCancel,
+                modifier = Modifier.fillMaxWidth()
             )
+
+            // --- Compact header (artwork stays portal-dockable while credits fade/dim) ---
+            Box(
+                modifier = Modifier.graphicsLayer {
+                    alpha = headerAlpha
+                }
+            ) {
+                CompactPlayerHeader(
+                    coverArtPath = song.coverArtPath ?: song.artworkUrl,
+                    title = song.title,
+                    artist = song.artist,
+                    isFavorite = isFavorite,
+                    onToggleFavorite = onToggleFavorite,
+                    onMoreClick = onMoreClick,
+                    onArtistClick = onCompactArtistClick,
+                    fallbackUrl = song.artworkUrl,
+                    coverSource = song.coverSource,
+                    isPlaying = isPlaying && !reduceAnimation,
+                    coverModifier = Modifier
+                        .onGloballyPositioned { coords -> onReportCompactArtCoords(coords) }
+                        .drawWithContent {
+                            if (shouldRecordPortal() && onRecordArtContent != null) {
+                                onRecordArtContent {
+                                    this@drawWithContent.drawContent()
+                                }
+                            } else if (!shouldHideInPlaceWhenCollapsed()) {
+                                drawContent()
+                            }
+                        },
+                    creditsModifier = Modifier.graphicsLayer {
+                        val t = openFractionProvider()
+                        alpha = if (t < 1f) ((t - 0.25f) / 0.75f).coerceIn(0f, 1f) else 1f
+                    },
+                )
+            }
         }
 
         // --- Content area (Lyrics or Queue) ---
@@ -1402,7 +1916,12 @@ private fun ContentModeLayout(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .graphicsLayer { alpha = panelAlpha }
+                .graphicsLayer {
+                    val t = openFractionProvider()
+                    val dockReveal = if (t < 1f) ((t - 0.2f) / 0.8f).coerceIn(0f, 1f) else 1f
+                    alpha = panelAlpha.value * dockReveal
+                    translationY = (1f - t) * panelSlideTravelPx
+                }
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null
@@ -1435,14 +1954,22 @@ private fun ContentModeLayout(
                             isFullscreenContent = isFullscreenContent,
                             onSeek = onSeekLyrics,
                             onInteraction = onUserInteraction,
-                            animateWordFill = animateWordFill
+                            animateWordFill = animateWordFill,
+                            allowTopOverscrollHandoff = true,
+                            onCollapseDragStart = onCollapseDragStart,
+                            onCollapseDrag = onCollapseDrag,
+                            onCollapseGestureEnd = onCollapseGestureEnd,
+                            onCollapseGestureCancel = onCollapseGestureCancel,
+                            allowNonListCollapseGesture = allowHeaderGesture,
+                            currentSheetOffsetPx = currentSheetOffsetPx,
                         )
                     }
                     PlayerContentMode.Queue -> {
                         InlineQueueContent(
                             playerViewModel = playerViewModel,
                             listState = queueListState,
-                            onInteraction = onUserInteraction
+                            onInteraction = onUserInteraction,
+                            allowTopOverscrollHandoff = true
                         )
                     }
                     else -> {
@@ -1458,6 +1985,11 @@ private fun ContentModeLayout(
         // In Queue mode: controls always visible (no inactivity collapse)
         AnimatedVisibility(
             visible = !isFullscreenContent || contentMode == PlayerContentMode.Queue,
+            modifier = Modifier.graphicsLayer {
+                val t = openFractionProvider()
+                alpha = if (t < 1f) ((t - 0.2f) / 0.8f).coerceIn(0f, 1f) else 1f
+                translationY = (1f - t) * panelSlideTravelPx
+            },
             enter = fadeIn(tween(300)) + expandVertically(
                 expandFrom = Alignment.Bottom,
                 animationSpec = tween(300, easing = GratiaTheme.motion.standardEasing)
@@ -1469,13 +2001,12 @@ private fun ContentModeLayout(
         ) {
             Column {
                 // Progress Bar
-                GratiaProgressBar(
-                    progress = progress,
-                    currentTimeMs = currentTimeMs,
-                    durationMs = durationMs,
+                PlayerProgressSlot(
+                    playerViewModel = playerViewModel,
+                    isTrackLoading = isTrackLoading,
                     onSeek = onSeek,
                     onDragStart = onDragStart,
-                    onDragEnd = onDragEnd
+                    onDragEnd = onDragEnd,
                 )
 
                 Spacer(Modifier.height(GratiaTheme.spacing.small))
@@ -1486,7 +2017,9 @@ private fun ContentModeLayout(
                     onPlayPause = onPlayPause,
                     onPrevious = onPrevious,
                     onNext = onNext,
-                    glowColor = coverColors.vibrant
+                    glowColor = coverColors.vibrant,
+                    isLoading = isTrackLoading,
+                    reduceAnimation = reduceAnimation,
                 )
 
                 Spacer(Modifier.height(GratiaTheme.spacing.mediumSmall))
@@ -1523,7 +2056,14 @@ private fun LyricsContentArea(
     isFullscreenContent: Boolean,
     onSeek: (Long) -> Unit,
     onInteraction: () -> Unit,
-    animateWordFill: Boolean = true
+    animateWordFill: Boolean = true,
+    allowTopOverscrollHandoff: Boolean = false,
+    onCollapseDragStart: () -> Unit = {},
+    onCollapseDrag: (Float) -> Unit = {},
+    onCollapseGestureEnd: (Float) -> Unit = {},
+    onCollapseGestureCancel: () -> Unit = {},
+    allowNonListCollapseGesture: Boolean = true,
+    currentSheetOffsetPx: () -> Float = { 0f },
 ) {
     Box(
         modifier = Modifier
@@ -1563,25 +2103,48 @@ private fun LyricsContentArea(
                         ?: lyrics.provider.takeIf { it != "automatic" && !it.startsWith("legacy") }
                 },
                 animateWordFill = animateWordFill,
+                allowTopOverscrollHandoff = allowTopOverscrollHandoff,
                 modifier = Modifier.fillMaxSize()
             )
         } else if (isLyricsLoading) {
             // A lookup is still in flight — several providers are tried in turn,
             // so stand in for the page being fetched rather than showing an
             // empty state that is only going to be replaced.
-            LyricsSkeleton(modifier = Modifier.fillMaxSize())
+            LyricsSkeleton(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .expandedHeaderCollapseGesture(
+                        enabled = allowNonListCollapseGesture,
+                        currentOffsetPx = currentSheetOffsetPx,
+                        onStart = onCollapseDragStart,
+                        onDelta = onCollapseDrag,
+                        onEnd = onCollapseGestureEnd,
+                        onCancel = onCollapseGestureCancel,
+                    ),
+            )
         } else {
             // Nothing came back. Say so, rather than leaving the page blank.
             Box(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .expandedHeaderCollapseGesture(
+                        enabled = allowNonListCollapseGesture,
+                        currentOffsetPx = currentSheetOffsetPx,
+                        onStart = onCollapseDragStart,
+                        onDelta = onCollapseDrag,
+                        onEnd = onCollapseGestureEnd,
+                        onCancel = onCollapseGestureCancel,
+                    ),
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     // Two different absences, and they are worth telling
                     // apart: nothing came back at all, or something did and it
                     // carries no timings to follow along with.
+                    val hasInvalidRawPayload = com.gratia.music.lyrics.LyricsValidator
+                        .looksLikeRawStructuredPayload(lyricsRaw)
                     GratiaText(
-                        text = if (currentLyrics == null) {
+                        text = if (currentLyrics == null || hasInvalidRawPayload) {
                             "No lyrics for this song"
                         } else {
                             "No synced lyrics available"
@@ -1624,13 +2187,12 @@ private fun LyricsContentArea(
  */
 @Composable
 private fun PlayerCollapseHandle(
+    onDragStart: () -> Unit = {},
     onDragDelta: (Float) -> Unit,
     onGestureEnd: (Float) -> Unit,
+    onGestureCancel: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    val density = androidx.compose.ui.platform.LocalDensity.current
-    var velocityTracker = remember { androidx.compose.ui.input.pointer.util.VelocityTracker() }
-
     Box(
         modifier = modifier
             .height(28.dp)
@@ -1643,30 +2205,10 @@ private fun PlayerCollapseHandle(
                 .height(4.dp)
                 .clip(androidx.compose.foundation.shape.RoundedCornerShape(2.dp))
                 .background(Color.White.copy(alpha = 0.35f))
-                // One pointer is all a collapse gesture is. The "+1" is what
-                // keeps the pill's own size-change pointer data (from the clip
-                // and background modifiers) out of the tracker; changes to the
-                // pill's size must not read as drags.
-                .pointerInput(Unit) {
-                    detectVerticalDragGestures(
-                        onDragStart = { offset ->
-                            velocityTracker.resetTracking()
-                        },
-                        onVerticalDrag = { change, dragAmount ->
-                            change.consume()
-                            velocityTracker.addPosition(change.uptimeMillis, change.position)
-                            onDragDelta(dragAmount)
-                        },
-                        onDragEnd = {
-                            val velocity = velocityTracker.calculateVelocity().y
-                            onGestureEnd(velocity)
-                        },
-                        onDragCancel = { onGestureEnd(0f) }
-                    )
-                }
         )
     }
-    // Density is used implicitly through dp sizing above; keep the reference so
-    // imports stay stable if thresholds move here in future.
-    @Suppress("UNUSED_EXPRESSION") density
+    @Suppress("UNUSED_EXPRESSION") onDragStart
+    @Suppress("UNUSED_EXPRESSION") onDragDelta
+    @Suppress("UNUSED_EXPRESSION") onGestureEnd
+    @Suppress("UNUSED_EXPRESSION") onGestureCancel
 }

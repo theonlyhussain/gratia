@@ -83,7 +83,20 @@ fun ListeningHistoryScreen(
         item {
             AppleLargeTitleHeader(
                 title = "Listening History",
-                onBack = onNavigateBack
+                onBack = onNavigateBack,
+                action = if (entries.isNotEmpty()) {
+                    {
+                        com.gratia.music.ui.glass.LiquidGlassPillButton(
+                            text = "Clear",
+                            onClick = { showClearDialog = true },
+                            shape = androidx.compose.foundation.shape.CircleShape,
+                            preset = com.gratia.music.ui.glass.GlassPreset.HEADER_CONTROL,
+                            normalBackgroundColor = GratiaTheme.colors.surface,
+                            contentColor = GratiaTheme.colors.error,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+                } else null,
             )
             Spacer(Modifier.height(8.dp))
         }
@@ -137,21 +150,7 @@ fun ListeningHistoryScreen(
                 }
             }
 
-            item {
-                Spacer(Modifier.height(24.dp))
-                TextButton(
-                    onClick = { showClearDialog = true },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                ) {
-                    Text(
-                        "Clear all history",
-                        color = GratiaTheme.colors.error,
-                        fontFamily = Inter,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
+            item(key = "history_bottom_spacer") {
                 Spacer(Modifier.height(32.dp))
             }
         }
@@ -175,7 +174,7 @@ fun ListeningHistoryScreen(
                     fontFamily = Inter
                 )
             },
-            containerColor = GratiaTheme.colors.surface,
+            containerColor = com.gratia.music.ui.glass.LiquidGlassOverlayContainerColor(GratiaTheme.colors.surface),
             confirmButton = {
                 TextButton(onClick = {
                     scope.launch { historyRepository.clear() }

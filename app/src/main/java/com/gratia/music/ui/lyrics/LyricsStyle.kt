@@ -183,17 +183,37 @@ internal fun lyricRowAlpha(side: LyricFocusSide, distance: Int): Float = when (s
 }
 
 /**
- * The blur half of the same falloff, on distance alone.
+ * Real focus blur falloff for lyrics not currently being sung, indexed by
+ * distance from the active group.
  *
- * Nothing for the line being sung or the two rows around it: those are the rows
- * people actually read along with, and softening them costs an offscreen layer
- * per row to make the words being read harder. It only starts once the stack is
- * genuinely falling away, and it stays light — a hard blur is not a fade, it is
- * an erasure, and it is what made a line that had just been sung look gone. At
- * the far end it is under a pixel and a half: enough to sit behind the reading
- * line, never enough to eat a letter of a row that is still on screen.
+ * Index 0 is the active line (always sharp: `0.dp`). Surrounding inactive lines
+ * receive a visible, smooth progressive blur (`3.5.dp` to `6.8.dp`) so the active
+ * lyric clearly stands out while surrounding verses keep soft visual context.
  */
-internal val LINE_FALLOFF_BLUR = arrayOf(0.dp, 0.dp, 0.dp, 1.dp, 1.4.dp)
+internal val LINE_FALLOFF_BLUR = arrayOf(0.dp, 3.5.dp, 4.8.dp, 5.8.dp, 6.8.dp)
+
+internal object LyricsDebugPolicy {
+    fun shouldRenderScrollDebug(
+        isDebugBuild: Boolean,
+        isDeveloperMode: Boolean,
+        scrollDebugEnabled: Boolean,
+    ): Boolean = isDebugBuild && isDeveloperMode && scrollDebugEnabled
+}
+
+internal fun lyricBlurRadiusForRow(
+    isActiveLine: Boolean,
+    focusDistance: Int,
+    isBrowsing: Boolean,
+    reduceAnimation: Boolean,
+    blurUnfocused: Boolean,
+    canBlur: Boolean = CAN_BLUR,
+): androidx.compose.ui.unit.Dp {
+    if (!canBlur || reduceAnimation || isBrowsing || isActiveLine || !blurUnfocused) {
+        return 0.dp
+    }
+    val step = focusDistance.coerceIn(1, LINE_FALLOFF_BLUR.lastIndex)
+    return LINE_FALLOFF_BLUR[step]
+}
 
 /**
  * How long the line being sung takes to arrive, against [LYRIC_SETTLE_MS] for

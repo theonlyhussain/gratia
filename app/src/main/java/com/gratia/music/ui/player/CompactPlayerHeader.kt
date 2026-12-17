@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -32,11 +33,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.gratia.music.ui.components.AnimatedText
 import com.gratia.music.ui.components.CoverArtImage
 import com.gratia.music.ui.components.GratiaIcon
+import com.gratia.music.ui.glass.GlassPreset
+import com.gratia.music.ui.glass.LiquidGlassIconButton
+import com.gratia.music.ui.glass.LocalLiquidGlassState
 import com.gratia.music.ui.theme.GratiaTheme
 
 /**
@@ -55,36 +61,51 @@ fun CompactPlayerHeader(
     isFavorite: Boolean,
     onToggleFavorite: () -> Unit,
     onMoreClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onArtistClick: () -> Unit = {},
+    fallbackUrl: String? = null,
+    coverSource: String? = null,
+    coverModifier: Modifier = Modifier,
+    creditsModifier: Modifier = Modifier,
+    isPlaying: Boolean = true,
 ) {
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) {}
             .padding(horizontal = GratiaTheme.spacing.mediumLarge, vertical = GratiaTheme.spacing.small),
         verticalAlignment = Alignment.CenterVertically
     ) {
         // Small artwork thumbnail
-        CoverArtImage(
-            coverArtPath = coverArtPath,
-            title = title,
-            artist = artist,
-            size = 48.dp,
-            cornerRadius = 10.dp
-        )
+        Box(modifier = coverModifier) {
+            CoverArtImage(
+                coverArtPath = coverArtPath,
+                title = title,
+                artist = artist,
+                size = 48.dp,
+                cornerRadius = 10.dp,
+                fallbackUrl = fallbackUrl,
+                coverSource = coverSource,
+            )
+        }
 
         Spacer(Modifier.width(GratiaTheme.spacing.mediumSmall))
 
-        CompactHeaderCredits(
-            title = title,
-            artist = artist,
-            isFavorite = isFavorite,
-            onToggleFavorite = onToggleFavorite,
-            onMoreClick = onMoreClick
-        )
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .then(creditsModifier),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            CompactHeaderCredits(
+                title = title,
+                artist = artist,
+                isFavorite = isFavorite,
+                onToggleFavorite = onToggleFavorite,
+                onMoreClick = onMoreClick,
+                onArtistClick = onArtistClick,
+                isPlaying = isPlaying,
+            )
+        }
     }
 }
 
@@ -104,7 +125,9 @@ internal fun RowScope.CompactHeaderCredits(
     artist: String,
     isFavorite: Boolean,
     onToggleFavorite: () -> Unit,
-    onMoreClick: () -> Unit
+    onMoreClick: () -> Unit,
+    onArtistClick: () -> Unit = {},
+    isPlaying: Boolean = true,
 ) {
     // Song title + artist
     Column(modifier = Modifier.weight(1f)) {
@@ -117,16 +140,21 @@ internal fun RowScope.CompactHeaderCredits(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             fadeDurationMs = GratiaTheme.motion.normal,
-            isMarquee = true
+            isMarquee = isPlaying
         )
         AnimatedText(
             text = artist,
             style = GratiaTheme.typography.caption,
-            color = Color.White.copy(alpha = 0.55f),
+            color = Color.White.copy(alpha = 0.68f),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             fadeDurationMs = GratiaTheme.motion.normal,
-            isMarquee = false
+            isMarquee = false,
+            modifier = Modifier
+                .defaultMinSize(minHeight = 28.dp)
+                .clickable(role = Role.Button, onClick = onArtistClick)
+                .padding(vertical = 2.dp)
+                .testTag("compact_player_header_artist")
         )
     }
 
@@ -151,80 +179,48 @@ private fun CompactFavoriteButton(
 ) {
     val view = LocalView.current
     val haptics = GratiaTheme.haptics
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-
-    val scale by animateFloatAsState(
-        targetValue = if (isPressed) 0.85f else 1.0f,
-        animationSpec = spring(dampingRatio = 0.5f, stiffness = 600f),
-        label = "compactFavScale"
-    )
+    val glassState = LocalLiquidGlassState.current
 
     val starColor by animateColorAsState(
-        targetValue = if (isFavorite) Color.White else Color.White.copy(alpha = 0.7f),
+        targetValue = if (isFavorite) Color.White else Color.White.copy(alpha = 0.85f),
         animationSpec = tween(200),
         label = "compactStarColor"
     )
 
-    Box(
-        modifier = Modifier
-            .size(32.dp)
-            .scale(scale)
-            .clip(CircleShape)
-            .background(Color.White.copy(alpha = 0.12f))
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = {
-                    haptics.medium(view)
-                    onToggle()
-                }
-            ),
-        contentAlignment = Alignment.Center
-    ) {
-        GratiaIcon(
-            imageVector = if (isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
-            contentDescription = if (isFavorite) "Remove from favorites" else "Add to favorites",
-            tint = starColor,
-            size = 18.dp
-        )
-    }
+    LiquidGlassIconButton(
+        icon = if (isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
+        contentDescription = if (isFavorite) "Remove from favorites" else "Add to favorites",
+        onClick = {
+            haptics.medium(view)
+            onToggle()
+        },
+        size = 36.dp,
+        iconSize = 18.dp,
+        preset = GlassPreset.PLAYER_CONTROL,
+        tint = starColor,
+        normalBackgroundColor = if (glassState.isDark) Color(0xFF282830) else Color(0xFF2E2E36),
+        glassTintColor = if (isFavorite) Color.White.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.12f),
+    )
 }
 
 @Composable
 private fun CompactMoreButton(onClick: () -> Unit) {
     val view = LocalView.current
     val haptics = GratiaTheme.haptics
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
+    val glassState = LocalLiquidGlassState.current
 
-    val scale by animateFloatAsState(
-        targetValue = if (isPressed) 0.85f else 1.0f,
-        animationSpec = spring(dampingRatio = 0.5f, stiffness = 600f),
-        label = "compactMoreScale"
+    LiquidGlassIconButton(
+        icon = Icons.Default.MoreHoriz,
+        contentDescription = "More options",
+        onClick = {
+            haptics.medium(view)
+            onClick()
+        },
+        size = 36.dp,
+        iconSize = 18.dp,
+        preset = GlassPreset.PLAYER_CONTROL,
+        tint = Color.White.copy(alpha = 0.9f),
+        normalBackgroundColor = if (glassState.isDark) Color(0xFF282830) else Color(0xFF2E2E36),
+        glassTintColor = Color.White.copy(alpha = 0.12f),
     )
-
-    Box(
-        modifier = Modifier
-            .size(32.dp)
-            .scale(scale)
-            .clip(CircleShape)
-            .background(Color.White.copy(alpha = 0.12f))
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = {
-                    haptics.medium(view)
-                    onClick()
-                }
-            ),
-        contentAlignment = Alignment.Center
-    ) {
-        GratiaIcon(
-            imageVector = Icons.Default.MoreHoriz,
-            contentDescription = "More options",
-            tint = Color.White.copy(alpha = 0.7f),
-            size = 18.dp
-        )
-    }
 }

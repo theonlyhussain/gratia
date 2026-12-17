@@ -54,13 +54,12 @@ object SourceResolver {
      * the settings UI only when a lossless-capable source is actually enabled,
      * so no caller can ask a lossless source that does not exist.
      */
-    fun requestForNow(qualitySetting: String): StreamRequest = when {
-        qualitySetting.equals("LOSSLESS", ignoreCase = true) &&
-            SourceRegistry.activeForPlayback().any { it.canServeLossless } -> StreamRequest.Lossless
-        qualitySetting.equals("HIGH", ignoreCase = true) -> StreamRequest.Best
-        qualitySetting.equals("NORMAL", ignoreCase = true) -> StreamRequest.Capped(160)
-        else -> StreamRequest.Capped(96)
-    }
+    fun requestForNow(qualitySetting: String): StreamRequest =
+        com.gratia.music.player.StreamingQualityTier
+            .fromSetting(qualitySetting)
+            .toSourceStreamRequest(
+                canServeLossless = SourceRegistry.activeForPlayback().any { it.canServeLossless }
+            )
 
     /**
      * A stream that genuinely beats [playing], for a track that is already

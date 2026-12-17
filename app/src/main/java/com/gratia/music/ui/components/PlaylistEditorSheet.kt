@@ -17,10 +17,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.foundation.border
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,29 +56,44 @@ import java.io.File
 @Composable
 fun PlaylistEditorSheet(
     initialSong: SongEntity? = null,
+    initialName: String = "",
+    initialDescription: String = "",
+    initialCoverArtUri: Uri? = null,
     onDismiss: () -> Unit,
     onSave: (name: String, description: String, customImageUri: Uri?) -> Unit,
     onAddMusic: ((name: String, description: String, customImageUri: Uri?) -> Unit)? = null
 ) {
-    var name by remember { mutableStateOf("New Playlist") }
-    var description by remember { mutableStateOf("") }
-    var customImageUri by remember { mutableStateOf<Uri?>(null) }
-    
+    var name by rememberSaveable(initialName) { mutableStateOf(initialName) }
+    var description by rememberSaveable(initialDescription) { mutableStateOf(initialDescription) }
+    var customImageUri by rememberSaveable(initialCoverArtUri) { mutableStateOf(initialCoverArtUri) }
+    var validationError by remember { mutableStateOf<String?>(null) }
+    var isSubmitting by remember { mutableStateOf(false) }
+
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
-        onResult = { uri -> 
-            if (uri != null) customImageUri = uri 
+        onResult = { uri ->
+            if (uri != null) customImageUri = uri
         }
     )
+
+    val context = LocalContext.current
 
     // Extract dominant colors from initial song art
     var dominantColors by remember { mutableStateOf(listOf(Color(0xFF2C2C2E), Color(0xFF1C1C1E))) }
     LaunchedEffect(initialSong) {
-        val path = initialSong?.coverArtPath
-        if (!path.isNullOrBlank() && File(path).exists()) {
+        val path = initialSong?.coverArtPath ?: initialSong?.artworkUrl
+        if (!path.isNullOrBlank()) {
             withContext(Dispatchers.IO) {
                 try {
-                    val bitmap = BitmapFactory.decodeFile(path)
+                    val bitmap = com.gratia.music.artwork.ArtworkBitmapFetcher.loadBitmap(
+                        context = context,
+                        source = path,
+                        fallbackUrl = initialSong?.artworkUrl,
+                        coverSource = initialSong?.coverSource,
+                        maxSizePx = com.gratia.music.artwork.ArtworkQuality.PREVIEW.maxPx,
+                        allowHardware = false,
+                        timeoutMs = 3_000L,
+                    )
                     if (bitmap != null) {
                         val palette = Palette.from(bitmap).generate()
                         val colors = listOfNotNull(
@@ -106,18 +126,33 @@ fun PlaylistEditorSheet(
     )
 
     val pagerState = rememberPagerState(pageCount = { 5 })
-    val context = LocalContext.current
+
+    fun effectiveCoverUri(): Uri? = if (pagerState.currentPage == 0) customImageUri else null
+
+    fun submitSave() {
+        val trimmedName = name.trim()
+        if (trimmedName.isEmpty()) {
+            validationError = "Please enter a playlist name"
+            return
+        }
+        if (isSubmitting) return
+        isSubmitting = true
+        onSave(trimmedName, description.trim(), effectiveCoverUri())
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        modifier = Modifier.fillMaxHeight(0.95f),
-        containerColor = GratiaTheme.colors.background,
+        modifier = Modifier.fillMaxHeight(0.92f),
+        containerColor = com.gratia.music.ui.glass.LiquidGlassOverlayContainerColor(GratiaTheme.colors.background),
         dragHandle = { BottomSheetDefaults.DragHandle(color = GratiaTheme.colors.glassBorder) }
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 24.dp)
+                .verticalScroll(rememberScrollState())
+                .imePadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp, vertical = 4.dp)
         ) {
             // Header
             Row(
@@ -130,36 +165,53 @@ fun PlaylistEditorSheet(
                     fontFamily = Inter,
                     color = GratiaTheme.colors.textSecondary,
                     fontSize = 16.sp,
-                    modifier = Modifier.clickable { onDismiss() }.padding(8.dp)
+                    modifier = Modifier.clickable { onDismiss() }.padding(vertical = 8.dp, horizontal = 4.dp)
                 )
+                Text(
+                    text = "New Playlist",
+                    fontFamily = SpaceGrotesk,
+                    color = GratiaTheme.colors.textPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                val canSubmit = name.isNotBlank() && !isSubmitting
                 Text(
                     text = "Done",
                     fontFamily = Inter,
-                    color = GratiaTheme.colors.accent,
+                    color = if (canSubmit) GratiaTheme.colors.accent else GratiaTheme.colors.textSecondary.copy(alpha = 0.45f),
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
-                    modifier = Modifier.clickable { onSave(name, description, customImageUri) }.padding(8.dp)
+                    modifier = Modifier
+                        .clickable { submitSave() }
+                        .padding(vertical = 8.dp, horizontal = 4.dp)
                 )
             }
 
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
             // Cover Carousel
             HorizontalPager(
                 state = pagerState,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(240.dp),
-                pageSpacing = 16.dp,
-                contentPadding = PaddingValues(horizontal = 48.dp)
+                    .height(216.dp),
+                pageSpacing = 14.dp,
+                contentPadding = PaddingValues(horizontal = 56.dp)
             ) { page ->
-                val pageScale = if (pagerState.currentPage == page) 1f else 0.9f
-                val pageAlpha = if (pagerState.currentPage == page) 1f else 0.5f
-
+                val isSelectedPage = pagerState.currentPage == page
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .clip(RoundedCornerShape(20.dp))
+                        .then(
+                            if (isSelectedPage) {
+                                Modifier.border(
+                                    1.5.dp,
+                                    GratiaTheme.colors.accent.copy(alpha = 0.7f),
+                                    RoundedCornerShape(20.dp),
+                                )
+                            } else Modifier
+                        )
                         .clickable {
                             if (page == 0) {
                                 photoPickerLauncher.launch(
@@ -170,36 +222,61 @@ fun PlaylistEditorSheet(
                     contentAlignment = Alignment.Center
                 ) {
                     if (page == 0) {
-                        // Camera or Custom Image
                         if (customImageUri != null) {
-                            AsyncImage(
-                                model = ImageRequest.Builder(context)
-                                    .data(customImageUri)
-                                    .crossfade(true)
-                                    .build(),
-                                contentDescription = "Custom Cover",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                AsyncImage(
+                                    model = ImageRequest.Builder(context)
+                                        .data(customImageUri)
+                                        .crossfade(true)
+                                        .build(),
+                                    contentDescription = "Custom Cover",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                                IconButton(
+                                    onClick = { customImageUri = null },
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(8.dp)
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black.copy(alpha = 0.6f))
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Remove cover",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
                         } else {
                             Box(
                                 modifier = Modifier.fillMaxSize().background(GratiaTheme.colors.surfaceHover),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Box(
-                                    modifier = Modifier.size(64.dp).clip(CircleShape).background(GratiaTheme.colors.accent),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.CameraAlt,
-                                        contentDescription = "Pick Image",
-                                        tint = Color.White
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Box(
+                                        modifier = Modifier.size(56.dp).clip(CircleShape).background(GratiaTheme.colors.accent),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.CameraAlt,
+                                            contentDescription = "Pick Image",
+                                            tint = Color.White
+                                        )
+                                    }
+                                    Spacer(Modifier.height(10.dp))
+                                    Text(
+                                        text = "Choose cover",
+                                        fontFamily = Inter,
+                                        fontSize = 13.sp,
+                                        color = GratiaTheme.colors.textSecondary,
                                     )
                                 }
                             }
                         }
                     } else {
-                        // Generated Gradients
                         val brush = when (page) {
                             1 -> Brush.linearGradient(dominantColors)
                             2 -> Brush.radialGradient(dominantColors, radius = 800f + animatedOffset)
@@ -212,9 +289,9 @@ fun PlaylistEditorSheet(
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = name.takeIf { it.isNotBlank() } ?: "Playlist",
+                                text = name.trim().takeIf { it.isNotBlank() } ?: "Playlist",
                                 fontFamily = SpaceGrotesk,
-                                fontSize = 32.sp,
+                                fontSize = 28.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White,
                                 textAlign = TextAlign.Center,
@@ -227,7 +304,7 @@ fun PlaylistEditorSheet(
 
             // Pager Indicators
             Row(
-                Modifier.height(24.dp).fillMaxWidth().padding(top = 16.dp),
+                Modifier.height(24.dp).fillMaxWidth().padding(top = 12.dp),
                 horizontalArrangement = Arrangement.Center
             ) {
                 repeat(5) { iteration ->
@@ -242,12 +319,15 @@ fun PlaylistEditorSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(32.dp))
+            Spacer(modifier = Modifier.height(20.dp))
 
             // Title Field
             BasicTextField(
                 value = name,
-                onValueChange = { name = it },
+                onValueChange = {
+                    name = it
+                    if (validationError != null && it.isNotBlank()) validationError = null
+                },
                 textStyle = TextStyle(
                     color = GratiaTheme.colors.textPrimary,
                     fontSize = 24.sp,
@@ -258,13 +338,13 @@ fun PlaylistEditorSheet(
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                 cursorBrush = SolidColor(GratiaTheme.colors.accent),
-                modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
                 decorationBox = { innerTextField ->
                     Box(contentAlignment = Alignment.Center) {
                         if (name.isEmpty()) {
                             Text(
                                 text = "Playlist Name",
-                                color = GratiaTheme.colors.textSecondary,
+                                color = GratiaTheme.colors.textSecondary.copy(alpha = 0.7f),
                                 fontSize = 24.sp,
                                 fontFamily = SpaceGrotesk,
                                 fontWeight = FontWeight.Bold
@@ -274,6 +354,16 @@ fun PlaylistEditorSheet(
                     }
                 }
             )
+            if (validationError != null) {
+                Text(
+                    text = validationError!!,
+                    fontFamily = Inter,
+                    fontSize = 12.sp,
+                    color = GratiaTheme.colors.error,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                )
+            }
 
             HorizontalDivider(color = GratiaTheme.colors.glassBorder)
 
@@ -287,7 +377,7 @@ fun PlaylistEditorSheet(
                     fontFamily = Inter
                 ),
                 cursorBrush = SolidColor(GratiaTheme.colors.accent),
-                modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
+                modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
                 decorationBox = { innerTextField ->
                     Box(contentAlignment = Alignment.CenterStart) {
                         if (description.isEmpty()) {
@@ -304,10 +394,9 @@ fun PlaylistEditorSheet(
             )
 
             HorizontalDivider(color = GratiaTheme.colors.glassBorder)
-            
-            Spacer(modifier = Modifier.height(16.dp))
 
-            // Tracklist placeholder (just Add Music button for now as per the industry standard)
+            Spacer(modifier = Modifier.height(12.dp))
+
             if (initialSong != null) {
                 SongRow(
                     song = initialSong,
@@ -316,22 +405,29 @@ fun PlaylistEditorSheet(
                     isPlaying = false,
                     onClick = {}
                 )
+                Spacer(modifier = Modifier.height(8.dp))
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
-            
             // Add Music Button
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { 
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable {
+                        val trimmedName = name.trim()
+                        if (trimmedName.isEmpty()) {
+                            validationError = "Please enter a playlist name"
+                            return@clickable
+                        }
+                        if (isSubmitting) return@clickable
                         if (onAddMusic != null) {
-                            onAddMusic(name, description, customImageUri)
+                            isSubmitting = true
+                            onAddMusic(trimmedName, description.trim(), effectiveCoverUri())
                         } else {
-                            Toast.makeText(context, "Please save the playlist first to add more music.", Toast.LENGTH_SHORT).show()
+                            submitSave()
                         }
                     }
-                    .padding(vertical = 12.dp),
+                    .padding(vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
@@ -355,6 +451,7 @@ fun PlaylistEditorSheet(
                     color = GratiaTheme.colors.textPrimary
                 )
             }
+            Spacer(modifier = Modifier.height(20.dp))
         }
     }
 }

@@ -12,7 +12,8 @@ class CacheManager(private val context: Context) {
     }
 
     suspend fun getCoilCacheSize(): Long = withContext(Dispatchers.IO) {
-        getFolderSize(File(context.cacheDir, "image_cache"))
+        getFolderSize(File(context.cacheDir, "artwork_disk_cache")) +
+            getFolderSize(File(context.cacheDir, "image_cache"))
     }
 
     suspend fun clearArtworkCache() = withContext(Dispatchers.IO) {
@@ -21,13 +22,30 @@ class CacheManager(private val context: Context) {
         com.gratia.music.GratiaApp.instance.database.artworkDao().clearCache()
     }
 
+    @OptIn(coil.annotation.ExperimentalCoilApi::class)
     suspend fun clearCoilCache() = withContext(Dispatchers.IO) {
+        runCatching {
+            val loader = coil.Coil.imageLoader(context)
+            loader.diskCache?.clear()
+            loader.memoryCache?.clear()
+        }
+        deleteFolder(File(context.cacheDir, "artwork_disk_cache"))
         deleteFolder(File(context.cacheDir, "image_cache"))
+        CoverColorCache.clearCache()
+    }
+
+    suspend fun getPlaybackAudioCacheSize(): Long = withContext(Dispatchers.IO) {
+        getFolderSize(File(context.cacheDir, "audio_cache"))
+    }
+
+    suspend fun clearPlaybackAudioCache(): Int = withContext(Dispatchers.IO) {
+        com.gratia.music.player.PlaybackAudioCache.getInstance(context).clearPlaybackCache()
     }
 
     suspend fun clearAllCaches() {
         clearArtworkCache()
         clearCoilCache()
+        clearPlaybackAudioCache()
     }
 
     private fun getFolderSize(folder: File): Long {

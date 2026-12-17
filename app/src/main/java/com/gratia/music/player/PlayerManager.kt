@@ -17,6 +17,7 @@ import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import com.gratia.music.GratiaApp
+import com.gratia.music.data.AutoPlayPreference
 import com.gratia.music.data.model.SongEntity
 import com.gratia.music.data.model.playsFromDevice
 import com.gratia.music.data.repository.ListeningEventRepository
@@ -24,9 +25,12 @@ import com.gratia.music.data.worker.MetadataSyncWorker
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -140,7 +144,7 @@ class PlayerManager(private val context: Context) {
     private val removedThisSession: MutableSet<String> =
         java.util.Collections.synchronizedSet(mutableSetOf())
 
-    /** The retention signal, applied only when the seed itself is a local file. */
+    /** The retention signal retained for listening analytics compatibility. */
     @Volatile
     private var autoplayLocalAction: QueueAction = QueueAction.MAINTAIN_VIBE
 
@@ -215,6 +219,16 @@ class PlayerManager(private val context: Context) {
     private val _autoplayEnabled = MutableStateFlow(false)
     val autoplayEnabled: StateFlow<Boolean> = _autoplayEnabled.asStateFlow()
 
+    private val _queueEntries = MutableStateFlow<List<QueueEntry>>(emptyList())
+    val queueEntries: StateFlow<List<QueueEntry>> = _queueEntries.asStateFlow()
+
+    private val _playbackContextTitle = MutableStateFlow<String?>(null)
+    val playbackContextTitle: StateFlow<String?> = _playbackContextTitle.asStateFlow()
+
+    private var autoplayJob: Job? = null
+    @Volatile
+    private var currentAutoplayRequestId: Long = 0L
+
     /**
      * Where the AutoPlay machinery stands for the current session — one state
      * the queue screen reads to render its AutoPlay section. Idle and empty is
@@ -241,6 +255,8 @@ class PlayerManager(private val context: Context) {
     private val _playbackOrigin = MutableStateFlow(PlaybackOrigin.UNKNOWN)
     val playbackOrigin: StateFlow<PlaybackOrigin> = _playbackOrigin.asStateFlow()
 
+    fun explicitIdsSnapshot(): Set<String> = synchronized(explicitQueueIds) { explicitQueueIds.toSet() }
+
     private val _history = MutableStateFlow<List<SongEntity>>(emptyList())
     val history: StateFlow<List<SongEntity>> = _history.asStateFlow()
 
@@ -256,27 +272,28 @@ class PlayerManager(private val context: Context) {
      * with what the service is doing. The separate booleans below are kept as
      * flows derived from this state for existing readers.
      */
-    enum class PlaybackLoadState { IDLE, RESOLVING, BUFFERING, PLAYING, PAUSED, ERROR }
+    enum class PlaybackLoadState { IDLE, RESOLVING, BUFFERING, PLAYING, PAUSED, CANCELLED, ERROR }
 
     private val _loadState = MutableStateFlow(PlaybackLoadState.IDLE)
     val loadState: StateFlow<PlaybackLoadState> = _loadState.asStateFlow()
 
     /**
      * Identity of the manual play request currently being honoured.
-     * Incremented on every [playSong]; an asynchronous resolution that comes
-     * back under a different id belongs to a track the listener has already
-     * replaced, and its callback must not start audio or restore UI (spec 47/48).
+     * Incremented on every [playSong] and [cancelLoadingPlayback].
      */
     private val _playRequestId = MutableStateFlow(0L)
     @Volatile
     private var playRequestId: Long = 0L
 
+    private var resolveJob: kotlinx.coroutines.Job? = null
+
     /**
-     * True while a remote stream is being resolved for the current request.
-     * Surfaced so the UI can show "Resolving…" instead of looking dead while
-     * the network walk runs — and so it doesn't claim the new track is playing
-     * before playback has actually been accepted.
+     * The song ID currently in [PlaybackLoadState.RESOLVING] or [PlaybackLoadState.BUFFERING],
+     * or `null` when idle/playing/paused/cancelled/errored.
      */
+    private val _loadingSongId = MutableStateFlow<String?>(null)
+    val loadingSongId: StateFlow<String?> = _loadingSongId.asStateFlow()
+
     private val _isResolvingRemote = MutableStateFlow(false)
     val isResolvingRemote: StateFlow<Boolean> = _isResolvingRemote.asStateFlow()
 
@@ -285,11 +302,17 @@ class PlayerManager(private val context: Context) {
     val isBuffering: StateFlow<Boolean> = _isBuffering.asStateFlow()
 
     private fun setLoadState(state: PlaybackLoadState) {
+        val loadingTarget = if (state == PlaybackLoadState.RESOLVING || state == PlaybackLoadState.BUFFERING) {
+            _currentSong.value?.id
+        } else {
+            null
+        }
+        _loadingSongId.value = loadingTarget
         if (_loadState.value == state) return
         _loadState.value = state
         _isResolvingRemote.value = state == PlaybackLoadState.RESOLVING
         _isBuffering.value = state == PlaybackLoadState.BUFFERING
-        Log.d(TAG, "PLAYBACK_STATE state=$state track='${_currentSong.value?.title ?: "none"}'")
+        Log.d(TAG, "PLAYBACK_STATE state=$state track='${_currentSong.value?.title ?: "none"}' loadingSongId=${loadingTarget ?: "none"}")
     }
 
     private val _audioFormat = MutableStateFlow<AudioFormatInfo?>(null)
@@ -327,9 +350,20 @@ class PlayerManager(private val context: Context) {
 
     private var progressJob: Job? = null
     private var backgroundSyncJob: Job? = null
-    private val scope = CoroutineScope(Dispatchers.Main)
+    private val scopeExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e(TAG, "Uncaught PlayerManager coroutine exception", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main + scopeExceptionHandler)
+    @Volatile
+    private var lastEndedHandledRequestKey: String? = null
 
-    private data class PendingPlayRequest(val song: SongEntity, val queue: List<SongEntity>, val playImmediately: Boolean, val seekPosition: Long)
+    private data class PendingPlayRequest(
+        val song: SongEntity,
+        val queue: List<SongEntity>,
+        val playImmediately: Boolean,
+        val seekPosition: Long,
+        val requestId: Long,
+    )
     // Pending playback request — used when we need to reconnect before playing
     private var pendingPlay: PendingPlayRequest? = null
     private var isRetryingPlayback = false
@@ -345,6 +379,18 @@ class PlayerManager(private val context: Context) {
     private val streamRefreshBudget = mutableMapOf<String, Int>()
 
     private val playerListener = object : Player.Listener {
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int,
+        ) {
+            if (reason == Player.DISCONTINUITY_REASON_SEEK ||
+                reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
+            ) {
+                sessionLastPositionMs = newPosition.positionMs.coerceAtLeast(0L)
+            }
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
             Log.d(TAG, "onPlaybackStateChanged: state=$playbackState (IDLE=1, BUFFERING=2, READY=3, ENDED=4)")
             val controller = mediaController ?: return
@@ -360,7 +406,25 @@ class PlayerManager(private val context: Context) {
                     Log.d(TAG, "STATE_READY: duration=${dur}ms")
                     _durationMs.value = dur
                     _playbackError.value = null
-                    _currentSong.value?.let { streamRefreshBudget.remove(it.id) }
+                    _currentSong.value?.let { current ->
+                        streamRefreshBudget.remove(current.id)
+                        if (dur > 0L && current.durationMs <= 0L) {
+                            val updated = current.copy(durationMs = dur)
+                            _currentSong.value = updated
+                            updateSongInQueue(current.id, updated)
+                            scope.launch(Dispatchers.IO) {
+                                runCatching {
+                                    GratiaApp.instance.database.songDao()
+                                        .updateDurationMsIfMissing(current.id, dur)
+                                }
+                            }
+                        }
+                        if (current.storageProvider != "local" && !current.isDownloaded) {
+                            scope.launch(Dispatchers.IO) {
+                                PlaybackAudioCache.getInstance(context).syncEntryFromCache(current)
+                            }
+                        }
+                    }
                     // A source the player has accepted ends every wait — the
                     // resolving walk AND prepare-time buffering. The old
                     // rule (derive from READY only when RESOLVING) is what
@@ -370,13 +434,35 @@ class PlayerManager(private val context: Context) {
                         ?.let { setLoadState(it) }
                 }
                 Player.STATE_ENDED -> {
-                    Log.d(TAG, "STATE_ENDED: handling song end")
+                    val endedSong = _currentSong.value
+                    val endedKey = "$playRequestId:${endedSong?.id ?: ""}"
+                    if (lastEndedHandledRequestKey == endedKey) {
+                        Log.d(TAG, "STATE_ENDED: duplicate event ignored for key=$endedKey")
+                        return
+                    }
+                    lastEndedHandledRequestKey = endedKey
+                    Log.d(TAG, "STATE_ENDED: handling song end key=$endedKey")
+                    if (endedSong != null && endedSong.storageProvider != "local" && !endedSong.isDownloaded) {
+                        scope.launch(Dispatchers.IO) {
+                            runCatching {
+                                PlaybackAudioCache.getInstance(context).syncEntryFromCache(endedSong)
+                            }.onFailure { e ->
+                                Log.w(TAG, "syncEntryFromCache failed on track end: ${e.message}")
+                            }
+                        }
+                    }
                     scope.launch {
-                        // Terminal flush of the track that just finished. Runs
-                        // before the queue advance so the skip flush the advance
-                        // triggers finds the session already closed.
-                        flushListeningSession("complete", completed = true)
-                        handleSongEndedSuspend()
+                        try {
+                            // Terminal flush of the track that just finished. Runs
+                            // before the queue advance so the skip flush the advance
+                            // triggers finds the session already closed.
+                            flushListeningSession("complete", completed = true)
+                            handleSongEndedSuspend()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.e(TAG, "handleSongEndedSuspend failed", e)
+                        }
                     }
                 }
                 Player.STATE_IDLE -> {
@@ -390,6 +476,8 @@ class PlayerManager(private val context: Context) {
                 }
                 Player.STATE_BUFFERING -> {
                     Log.d(TAG, "STATE_BUFFERING")
+                    // Buffering gap does not advance listened time; re-baseline on resume.
+                    sessionLastPositionMs = controller.currentPosition.coerceAtLeast(0L)
                     // A source is prepared and the player is waiting for data
                     // (spec 51) — distinct from RESOLVING, where no source exists.
                     PlaybackLoadRules.onPlaybackStateChanged(_loadState.value, playbackState, controller.playWhenReady)
@@ -419,6 +507,13 @@ class PlayerManager(private val context: Context) {
                 stopProgressUpdates()
                 cancelBackgroundSync()
                 flushListeningSession("pause")
+                _currentSong.value?.let { pausedSong ->
+                    if (pausedSong.storageProvider != "local" && !pausedSong.isDownloaded) {
+                        scope.launch(Dispatchers.IO) {
+                            PlaybackAudioCache.getInstance(context).syncEntryFromCache(pausedSong, markAccessed = false)
+                        }
+                    }
+                }
             }
         }
 
@@ -455,22 +550,36 @@ class PlayerManager(private val context: Context) {
                 // the URL) reads differently from any other stream failure.
                 val refreshReason = if (error.errorCodeName.contains("HTTP", ignoreCase = true)) "403" else "stream_error"
                 Log.w(TAG, "STREAM_REFRESH reason=$refreshReason videoId=${current.providerTrackId}")
-                scope.launch {
-                    val freshSource = withContext(Dispatchers.IO) {
-                        GratiaApp.instance.providerManager.resolvePlayback(current, forceFresh = true, reason = refreshReason)
+                val errorRequestId = playRequestId
+                resolveJob?.cancel()
+                resolveJob = scope.launch {
+                    try {
+                        val freshSource = withContext(Dispatchers.IO) {
+                            GratiaApp.instance.providerManager.resolvePlayback(current, forceFresh = true, reason = refreshReason)
+                        }
+                        if (errorRequestId != playRequestId || _loadState.value == PlaybackLoadState.CANCELLED || _currentSong.value?.id != current.id) {
+                            return@launch
+                        }
+                        // Bounded by isRetryingPlayback and the budget above: at most
+                        // MAX_STREAM_REFRESHES re-resolutions per track, each resumed
+                        // at the position the listener was at. No loop.
+                        if (freshSource != null && freshSource.streamUrl.isNotBlank()) {
+                            Log.d(TAG, "STREAM_RESOLVE_SUCCESS (refresh) videoId=${current.providerTrackId} — resuming at ${_currentTimeMs.value}ms")
+                            playResolvedMediaItem(
+                                current,
+                                freshSource.streamUrl,
+                                playImmediately = true,
+                                seekPosition = _currentTimeMs.value,
+                                expectedRequestId = errorRequestId,
+                            )
+                        } else {
+                            Log.e(TAG, "REMOTE_PLAY_FAILED reason=refresh_failed videoId=${current.providerTrackId}")
+                            _playbackError.value = "Couldn't play this song. Try again."
+                            setLoadState(PlaybackLoadState.ERROR)
+                        }
+                    } finally {
+                        isRetryingPlayback = false
                     }
-                    // Bounded by isRetryingPlayback and the budget above: at most
-                    // MAX_STREAM_REFRESHES re-resolutions per track, each resumed
-                    // at the position the listener was at. No loop.
-                    if (freshSource != null && freshSource.streamUrl.isNotBlank()) {
-                        Log.d(TAG, "STREAM_RESOLVE_SUCCESS (refresh) videoId=${current.providerTrackId} — resuming at ${_currentTimeMs.value}ms")
-                        playResolvedMediaItem(current, freshSource.streamUrl, playImmediately = true, seekPosition = _currentTimeMs.value)
-                    } else {
-                        Log.e(TAG, "REMOTE_PLAY_FAILED reason=refresh_failed videoId=${current.providerTrackId}")
-                        _playbackError.value = "Couldn't play this song. Try again."
-                        setLoadState(PlaybackLoadState.ERROR)
-                    }
-                    isRetryingPlayback = false
                 }
                 return
             }
@@ -567,8 +676,8 @@ class PlayerManager(private val context: Context) {
                 val source = restorableSourceOf(
                     song = song,
                     localUriUsable = isLocalUriReadable(song),
-                    downloadFileExists = !song.downloadPath.isNullOrBlank() &&
-                        java.io.File(song.downloadPath).exists(),
+                    downloadFileExists = com.gratia.music.data.local.LocalAudioAvailability
+                        .isDownloadLocationReadable(context, song.downloadPath),
                 )
                 if (source is RestorableSource.Unavailable) {
                     // Truthful state, not a fallback: the file the snapshot
@@ -601,13 +710,24 @@ class PlayerManager(private val context: Context) {
                     _playbackOrigin.value = snapshot.origin
                     // Queue tier context: rows the AutoPlay radio generated
                     // are restored as generated, so the queue screen keeps
-                    // its two sections instead of presenting radio rows as
-                    // the listener's own.
+                    // its tiers instead of presenting radio rows as the listener's own.
                     autoplayQueuedIds.addAll(snapshot.autoplayIds)
+                    val restoredEntries = if (snapshot.queueEntries.isNotEmpty()) {
+                        snapshot.queueEntries
+                    } else {
+                        queue.map { qSong ->
+                            QueueEntry(
+                                song = qSong,
+                                tier = if (qSong.id in snapshot.autoplayIds) QueueTier.AUTOPLAY else QueueTier.CONTEXT,
+                                origin = if (qSong.id in snapshot.autoplayIds) PlaybackOrigin.AUTOPLAY else snapshot.origin
+                            )
+                        }
+                    }
+                    _queueEntries.value = restoredEntries
                     // Restore paused — that is the product's resume behavior:
                     // nothing plays until the listener asks, and nothing is
                     // started twice to get there.
-                    pendingPlay = PendingPlayRequest(song, queue, false, position)
+                    pendingPlay = PendingPlayRequest(song, queue, false, position, playRequestId)
 
                     when (source) {
                         is RestorableSource.OnDevice ->
@@ -677,7 +797,10 @@ class PlayerManager(private val context: Context) {
         isConnecting = true
         Log.d(TAG, "connect(): building new MediaController connection")
 
-        // Clean up old future if any
+        // Clean up old future and listener if any
+        mediaController?.let { previous ->
+            runCatching { previous.removeListener(playerListener) }
+        }
         controllerFuture?.let {
             try {
                 MediaController.releaseFuture(it)
@@ -695,6 +818,7 @@ class PlayerManager(private val context: Context) {
                     val controller = controllerFuture?.get()
                     if (controller != null) {
                         mediaController = controller
+                        runCatching { controller.removeListener(playerListener) }
                         controller.addListener(playerListener)
                         Log.d(TAG, "connect(): SUCCESS — MediaController connected")
                         
@@ -771,6 +895,10 @@ class PlayerManager(private val context: Context) {
         if (!controller.isConnected) return
         val pending = pendingPlay ?: return
         pendingPlay = null
+        if (pending.requestId != playRequestId || _loadState.value == PlaybackLoadState.CANCELLED) {
+            Log.d(TAG, "PENDING_PLAY_IGNORED superseded/cancelled request=${pending.requestId} current=$playRequestId")
+            return
+        }
         Log.d(
             TAG,
             "PENDING_PLAY_EXECUTED track='${pending.song.title}' " +
@@ -850,6 +978,7 @@ class PlayerManager(private val context: Context) {
                 positionMs = _currentTimeMs.value,
                 origin = _playbackOrigin.value,
                 autoplayIds = autoplayQueuedIds.toSet(),
+                queueEntries = _queueEntries.value.take(MAX_PERSISTED_QUEUE),
                 savedAtMs = System.currentTimeMillis(),
             )
             settingsDataStore.savePlaybackSnapshot(snapshot.encode())
@@ -861,12 +990,34 @@ class PlayerManager(private val context: Context) {
         list: List<SongEntity>,
         playImmediately: Boolean = true,
         origin: PlaybackOrigin = PlaybackOrigin.UNKNOWN,
+        contextTitle: String? = null,
     ) {
         val oldCurrent = _currentSong.value
+        val oldLoadState = _loadState.value
+        if (playImmediately &&
+            oldCurrent?.id == song.id &&
+            (oldLoadState == PlaybackLoadState.RESOLVING || oldLoadState == PlaybackLoadState.BUFFERING)
+        ) {
+            Log.d(TAG, "PLAY_REQUEST_CANCEL_BY_RETAP track='${song.title}'")
+            cancelLoadingPlayback(song.id)
+            return
+        }
+
         _playbackOrigin.value = origin
+        _playbackContextTitle.value = contextTitle ?: when (origin) {
+            PlaybackOrigin.ALBUM -> song.album
+            PlaybackOrigin.ARTIST -> song.artist
+            else -> null
+        }
         // A new manual request invalidates every callback from the previous
-        // one: a resolution still in flight for the old track must neither
-        // start audio nor restore the old UI (spec 47/48/49).
+        // one and aborts any in-flight remote stream resolution immediately.
+        resolveJob?.cancel()
+        resolveJob = null
+        upgradeJob?.cancel()
+        upgradeJob = null
+        pendingPlay = null
+        isRetryingPlayback = false
+        lastEndedHandledRequestKey = null
         val requestId = ++playRequestId
         _playRequestId.value = requestId
         Log.d(TAG, "PLAY_REQUEST id=$requestId origin=${origin.name} track='${song.title}'")
@@ -879,30 +1030,43 @@ class PlayerManager(private val context: Context) {
         removedThisSession.clear()
         
         baseQueue = list
-        if (_shuffleEnabled.value) {
+        val queueSongs = if (_shuffleEnabled.value) {
             val idx = list.indexOfFirst { it.id == song.id }
             val remainder = if (idx >= 0 && idx < list.size - 1) list.subList(idx + 1, list.size) else emptyList()
             val before = if (idx > 0) list.subList(0, idx) else emptyList()
-            _queue.value = before + listOf(song) + remainder.shuffled()
-            currentQueueIndex = before.size
+            before + listOf(song) + remainder.shuffled()
         } else {
-            _queue.value = list
-            currentQueueIndex = list.indexOfFirst { it.id == song.id }.coerceAtLeast(0)
+            list
         }
+        
+        _queue.value = queueSongs
+        _queueEntries.value = queueSongs.map {
+            QueueEntry(
+                song = it,
+                tier = QueueTier.CONTEXT,
+                contextId = when (origin) {
+                    PlaybackOrigin.ALBUM -> it.providerAlbumId ?: it.album
+                    PlaybackOrigin.ARTIST -> it.providerArtistId
+                    else -> it.id
+                },
+                origin = origin
+            )
+        }
+        currentQueueIndex = queueSongs.indexOfFirst { it.id == song.id }.coerceAtLeast(0)
         
         _currentSong.value = song
         if (oldCurrent?.id != song.id) {
             _history.value = (listOf(song) + _history.value).distinctBy { it.id }.take(20)
             
-            // Log listening event for previously playing song
+            // Log listening event for previously playing song before rebinding session
             if (oldCurrent != null) {
-                // The flush names the track that WAS being listened to — the
-                // capture happens before the current-song swap below could
-                // misattribute the old track's time to the new one (stats spec
-                // 11: the reported "song in stats that was never played").
                 flushListeningSession("skip", song = oldCurrent, skipped = true)
-                resetListeningSession(song)
             }
+            resetListeningSession(song)
+        } else {
+            // Re-starting the same track from the beginning closes any open session cleanly
+            flushListeningSession("skip", song = song, skipped = true)
+            resetListeningSession(song)
         }
 
         // The listener chose this track. Whatever the player is doing —
@@ -929,17 +1093,23 @@ class PlayerManager(private val context: Context) {
         autoplayPlayedIds.clear()
         explicitQueueIds.clear()
 
-        // New session, new default: the persisted preference applies to remote
-        // tracks; local playback keeps its previous session state, because a
-        // local collection must not be silently handed to a remote radio (spec
-        // 16/17/93). toggleAutoplay remains the per-session override either way.
-        if (song.storageProvider != "local") {
-            scope.launch {
-                val pref = settingsDataStore.autoplayDefaultFlow.first()
-                if (!playbackSessionAutoplayApplied && pref != _autoplayEnabled.value) {
-                    if (pref) enableAutoplay() else disableAutoplay()
+        // Persistent preference discipline:
+        // Once disabled, AutoPlay stays DISABLED. Never overridden by search, album, artist, or playlist.
+        // If UNSET, default to enabled for single remote tracks, disabled otherwise.
+        scope.launch {
+            val pref = settingsDataStore.autoplayPreferenceFlow.first()
+            val shouldEnable = when (pref) {
+                AutoPlayPreference.ENABLED -> true
+                AutoPlayPreference.DISABLED -> false
+                AutoPlayPreference.UNSET -> {
+                    song.storageProvider != "local" && list.size == 1 && origin == PlaybackOrigin.SEARCH
                 }
-                playbackSessionAutoplayApplied = true
+            }
+            if (_autoplayEnabled.value != shouldEnable) {
+                _autoplayEnabled.value = shouldEnable
+                if (!shouldEnable) {
+                    clearAutoplayRegion()
+                }
             }
         }
 
@@ -962,7 +1132,8 @@ class PlayerManager(private val context: Context) {
         // A downloaded file is the case that can go stale underneath us: the
         // entry says downloaded, the bytes may no longer be there.
         if (song.isDownloaded && !song.downloadPath.isNullOrBlank()) {
-            return java.io.File(song.downloadPath).exists()
+            return com.gratia.music.data.local.LocalAudioAvailability
+                .isDownloadLocationReadable(context, song.downloadPath)
         }
         return true
     }
@@ -1001,6 +1172,17 @@ class PlayerManager(private val context: Context) {
         if (index < 0 || index >= q.size) return
         val song = q[index]
         val oldCurrent = _currentSong.value
+        resolveJob?.cancel()
+        resolveJob = null
+        upgradeJob?.cancel()
+        upgradeJob = null
+        pendingPlay = null
+        isRetryingPlayback = false
+        lastEndedHandledRequestKey = null
+        streamRefreshBudget.remove(song.id)
+        val requestId = ++playRequestId
+        _playRequestId.value = requestId
+        Log.d(TAG, "QUEUE_PLAY_REQUEST id=$requestId index=$index track='${song.title}'")
         currentQueueIndex = index
         _currentSong.value = song
         // A track the radio generated is identified as AutoPlay for as long as
@@ -1039,6 +1221,39 @@ class PlayerManager(private val context: Context) {
         _currentSong.value = song
         _queue.value = songQueue.toList() // Copy to prevent ConcurrentModificationException
         _currentTimeMs.value = seekPosition
+
+        // Prefetch high-resolution artwork for expanded player in the background (non-blocking)
+        com.gratia.music.ui.components.ArtworkPrefetcher.prefetchExpanded(
+            context = context,
+            coverArtPath = song.coverArtPath ?: song.artworkUrl,
+            fallbackUrl = song.artworkUrl,
+            coverSource = song.coverSource,
+        )
+        val curIdx = songQueue.indexOfFirst { it.id == song.id }
+        val nextUp = if (curIdx >= 0) songQueue.getOrNull(curIdx + 1) else null
+        if (nextUp != null) {
+            com.gratia.music.ui.components.ArtworkPrefetcher.prefetchNext(
+                context = context,
+                coverArtPath = nextUp.coverArtPath ?: nextUp.artworkUrl,
+                fallbackUrl = nextUp.artworkUrl,
+                coverSource = nextUp.coverSource,
+            )
+        }
+        // Self-heal legacy low-res downloaded covers asynchronously without blocking playback
+        if (song.coverSource == "downloaded_artwork" && !song.artworkUrl.isNullOrBlank()) {
+            scope.launch(Dispatchers.IO) {
+                val repaired = com.gratia.music.artwork.ArtworkResolver.default
+                    .repairLowResDownloadedCover(context, song)
+                if (repaired != null && repaired.absolutePath != song.coverArtPath) {
+                    runCatching {
+                        songRepo.updateCoverArt(song.id, repaired.absolutePath, "downloaded_artwork")
+                    }
+                    if (_currentSong.value?.id == song.id) {
+                        _currentSong.value = _currentSong.value?.copy(coverArtPath = repaired.absolutePath)
+                    }
+                }
+            }
+        }
         _playbackError.value = null
         // A new track starts on whatever it starts on; the previous track's
         // upgrade must not bleed into its badge.
@@ -1069,24 +1284,42 @@ class PlayerManager(private val context: Context) {
 
         if (!ensureConnected()) {
             Log.w(TAG, "playSong: not connected, queuing for after reconnect")
-            pendingPlay = PendingPlayRequest(song, songQueue, playImmediately, seekPosition)
+            pendingPlay = PendingPlayRequest(song, songQueue, playImmediately, seekPosition, requestId)
             return
         }
 
         val isRemote = song.storageProvider != "local"
 
         if (song.isDownloaded && !song.downloadPath.isNullOrBlank()) {
-            val file = java.io.File(song.downloadPath)
-            if (file.exists()) {
-                Log.d(TAG, "Playing downloaded offline file: ${file.absolutePath}")
-                playResolvedMediaItem(song, file.absolutePath, playImmediately, seekPosition)
+            val downloadLoc = song.downloadPath
+            if (com.gratia.music.data.local.LocalAudioAvailability.isDownloadLocationReadable(context, downloadLoc)) {
+                Log.d(TAG, "Playing downloaded offline audio: $downloadLoc")
+                playResolvedMediaItem(song, downloadLoc, playImmediately, seekPosition)
                 return
             } else {
-                Log.w(TAG, "Downloaded file missing at ${file.absolutePath}, falling back to stream")
+                Log.w(TAG, "Downloaded audio missing at $downloadLoc, falling back to stream")
             }
         }
 
+        val playbackAudioCache = PlaybackAudioCache.getInstance(context)
+        playbackAudioCache.setActiveSong(song.id)
+
         if (isRemote) {
+            if (!song.isDownloaded && playbackAudioCache.isSongCompletelyCached(song.id)) {
+                Log.d(TAG, "Playing completely cached stream from audio_cache for '${song.title}'")
+                if (playImmediately) {
+                    scope.launch(Dispatchers.IO) {
+                        playbackAudioCache.touchLastAccessed(song.id)
+                    }
+                }
+                playResolvedMediaItem(
+                    song,
+                    PlaybackAudioCache.cachedPlaceholderUri(song.id),
+                    playImmediately,
+                    seekPosition,
+                )
+                return
+            }
             // A restored snapshot the listener has not asked to play yet must
             // not open a network walk on its own: no remote spinner, no
             // offline error, before the first play (spec 16/21). The session
@@ -1104,15 +1337,16 @@ class PlayerManager(private val context: Context) {
             // plays *next*, never whether something keeps playing.
             Log.d(TAG, "SOURCE_RESOLUTION_START videoId=${song.providerTrackId} title='${song.title}' request=$requestId")
             setLoadState(PlaybackLoadState.RESOLVING)
-            scope.launch {
+            resolveJob?.cancel()
+            resolveJob = scope.launch {
                 try {
                     val source = withContext(Dispatchers.IO) {
                         Log.d(TAG, "STREAM_RESOLVE_START videoId=${song.providerTrackId}")
                         GratiaApp.instance.providerManager.resolvePlayback(song, forceFresh = false)
                     }
 
-                    // Stale-resolution gate, checked before anything is applied.
-                    if (requestId != playRequestId || _currentSong.value?.id != song.id) {
+                    // Stale-resolution / cancellation gate, checked before anything is applied.
+                    if (requestId != playRequestId || _currentSong.value?.id != song.id || _loadState.value == PlaybackLoadState.CANCELLED) {
                         Log.d(TAG, "SOURCE_RESOLUTION_STALE videoId=${song.providerTrackId} request=$requestId current=$playRequestId")
                         return@launch
                     }
@@ -1154,13 +1388,15 @@ class PlayerManager(private val context: Context) {
                     // stream is up. Playback continues either way — see
                     // [startUpgradeLook].
                     maybeMarkPendingUpgrade(song, source)
-                    playResolvedMediaItem(song, source.streamUrl, playImmediately, seekPosition)
+                    playResolvedMediaItem(song, source.streamUrl, playImmediately, seekPosition, expectedRequestId = requestId)
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    Log.e(TAG, "SOURCE_RESOLUTION_FAIL reason=exception videoId=${song.providerTrackId}: ${e.message}")
-                    _playbackError.value = "Couldn't play this song. Check network connection."
-                    setLoadState(PlaybackLoadState.ERROR)
+                    if (requestId == playRequestId && _loadState.value != PlaybackLoadState.CANCELLED) {
+                        Log.e(TAG, "SOURCE_RESOLUTION_FAIL reason=exception videoId=${song.providerTrackId}: ${e.message}")
+                        _playbackError.value = "Couldn't play this song. Check network connection."
+                        setLoadState(PlaybackLoadState.ERROR)
+                    }
                 }
             }
         } else {
@@ -1177,7 +1413,17 @@ class PlayerManager(private val context: Context) {
         }
     }
 
-    private fun playResolvedMediaItem(song: SongEntity, mediaUri: String, playImmediately: Boolean, seekPosition: Long) {
+    private fun playResolvedMediaItem(
+        song: SongEntity,
+        mediaUri: String,
+        playImmediately: Boolean,
+        seekPosition: Long,
+        expectedRequestId: Long = playRequestId,
+    ) {
+        if (expectedRequestId != playRequestId || _loadState.value == PlaybackLoadState.CANCELLED || _currentSong.value?.id != song.id) {
+            Log.d(TAG, "playResolvedMediaItem: ignored superseded/cancelled request=$expectedRequestId current=$playRequestId")
+            return
+        }
         val controller = mediaController ?: return
 
         try {
@@ -1261,25 +1507,25 @@ class PlayerManager(private val context: Context) {
         val metadataBuilder = MediaMetadata.Builder()
             .setTitle(song.title)
             .setArtist(song.artist)
-            .setAlbumTitle(song.album ?: "Gratia")
 
-        val artwork = song.artworkUrl ?: song.coverArtPath
-        if (!artwork.isNullOrBlank()) {
-            try {
-                val uriString = if (artwork.startsWith("content://") || artwork.startsWith("http")) {
-                    artwork
-                } else {
-                    "file://$artwork"
-                }
-                metadataBuilder.setArtworkUri(Uri.parse(uriString))
-            } catch (e: Exception) {
-                Log.e(TAG, "buildMediaItem: invalid artwork uri", e)
-            }
+        song.album?.takeIf { it.isNotBlank() }?.let { metadataBuilder.setAlbumTitle(it) }
+        resolveMediaArtworkUri(song)?.let { metadataBuilder.setArtworkUri(it) }
+
+        val parsedUri = if (mediaUri.startsWith("/")) {
+            Uri.fromFile(java.io.File(mediaUri))
+        } else {
+            Uri.parse(mediaUri)
         }
-
         return MediaItem.Builder()
-            .setUri(Uri.parse(mediaUri))
+            .setUri(parsedUri)
             .setMediaId(song.id)
+            .apply {
+                if (mediaUri.startsWith("http", ignoreCase = true) ||
+                    PlaybackAudioCache.isCachedPlaceholderUri(mediaUri)
+                ) {
+                    setCustomCacheKey(PlaybackAudioCache.cacheKeyForSongId(song.id))
+                }
+            }
             .setMediaMetadata(metadataBuilder.build())
             .build()
     }
@@ -1316,12 +1562,19 @@ class PlayerManager(private val context: Context) {
 
     private suspend fun mediaItemForCrossfade(song: SongEntity): MediaItem? {
         val localFile = song.downloadPath
-            ?.takeIf { song.isDownloaded && !it.isNullOrBlank() && java.io.File(it).exists() }
+            ?.takeIf {
+                song.isDownloaded && com.gratia.music.data.local.LocalAudioAvailability
+                    .isDownloadLocationReadable(context, it)
+            }
         if (localFile != null) return buildMediaItem(song, localFile)
 
         if (song.storageProvider == "local") {
             val uri = song.localUri ?: return null
             return buildMediaItem(song, uri)
+        }
+
+        if (PlaybackAudioCache.getInstance(context).isSongCompletelyCached(song.id)) {
+            return buildMediaItem(song, PlaybackAudioCache.cachedPlaceholderUri(song.id))
         }
 
         val expectedVideoId = song.providerTrackId ?: song.id.removePrefix("ytm_")
@@ -1412,8 +1665,11 @@ class PlayerManager(private val context: Context) {
      * replaces.
      */
     private fun playerHoldsCurrentSource(): Boolean {
+        val load = _loadState.value
+        if (load == PlaybackLoadState.CANCELLED || load == PlaybackLoadState.ERROR) return false
         val controller = mediaController ?: return false
         if (!controller.isConnected) return false
+        if (controller.playbackState == Player.STATE_IDLE) return false
         val song = _currentSong.value ?: return false
         return controller.mediaItemCount > 0 && controller.currentMediaItem?.mediaId == song.id
     }
@@ -1426,14 +1682,66 @@ class PlayerManager(private val context: Context) {
      */
     private fun startCurrentSongPlayback() {
         val song = _currentSong.value ?: return
+        resolveJob?.cancel()
+        resolveJob = null
+        upgradeJob?.cancel()
+        upgradeJob = null
+        pendingPlay = null
+        isRetryingPlayback = false
+        lastEndedHandledRequestKey = null
+        streamRefreshBudget.remove(song.id)
         val requestId = ++playRequestId
         _playRequestId.value = requestId
-        Log.d(TAG, "PLAY_REQUEST id=$requestId origin=${_playbackOrigin.value.name} reason=restored_source_not_prepared track='${song.title}'")
+        setLoadState(if (playableWithoutNetwork(song)) PlaybackLoadState.IDLE else PlaybackLoadState.RESOLVING)
+        Log.d(TAG, "PLAY_REQUEST id=$requestId origin=${_playbackOrigin.value.name} reason=restored_or_restarted_track track='${song.title}'")
         playSongInternal(song, _queue.value, playImmediately = true, seekPosition = _currentTimeMs.value)
     }
 
+    /**
+     * Cancels an in-flight song load ([PlaybackLoadState.RESOLVING] or [PlaybackLoadState.BUFFERING]),
+     * aborts stream resolution immediately, stops Media3 preparation, and clears the spinner while
+     * preserving the current track selection so a subsequent tap can restart cleanly.
+     */
+    fun cancelLoadingPlayback(songId: String? = null) {
+        val current = _currentSong.value
+        if (songId != null && current?.id != songId) return
+        val state = _loadState.value
+        if (state != PlaybackLoadState.RESOLVING && state != PlaybackLoadState.BUFFERING) return
+
+        playRequestId++
+        _playRequestId.value = playRequestId
+        resolveJob?.cancel()
+        resolveJob = null
+        upgradeJob?.cancel()
+        upgradeJob = null
+        pendingPlay = null
+        isRetryingPlayback = false
+        lastEndedHandledRequestKey = null
+        stopPlaybackImmediately()
+        PlaybackAudioCache.getInstance(context).setActiveSong(null)
+        _isPlaying.value = false
+        _playbackError.value = null
+        _isResolvingRemote.value = false
+        _isBuffering.value = false
+        _loadingSongId.value = null
+        setLoadState(PlaybackLoadState.CANCELLED)
+        saveStateToDataStore()
+        Log.d(TAG, "PLAYBACK_LOAD_CANCELLED request=$playRequestId cancelled='${current?.title ?: "none"}'")
+    }
+
     fun togglePlay() {
-        if (!ensureConnected()) return
+        val load = _loadState.value
+        if (load == PlaybackLoadState.RESOLVING || load == PlaybackLoadState.BUFFERING) {
+            cancelLoadingPlayback()
+            return
+        }
+        if (!ensureConnected()) {
+            val current = _currentSong.value
+            if (current != null && !playerHoldsCurrentSource()) {
+                startCurrentSongPlayback()
+            }
+            return
+        }
         val controller = mediaController ?: return
         if (controller.isPlaying) {
             Log.d(TAG, "togglePlay: pausing")
@@ -1444,24 +1752,45 @@ class PlayerManager(private val context: Context) {
                 startCurrentSongPlayback()
                 return
             }
+            lastEndedHandledRequestKey = null
+            if (controller.playbackState == Player.STATE_ENDED) {
+                controller.seekTo(0)
+            }
             Log.d(TAG, "togglePlay: playing")
             controller.play()
         }
     }
 
     fun pause() {
+        val load = _loadState.value
+        if (load == PlaybackLoadState.RESOLVING || load == PlaybackLoadState.BUFFERING) {
+            cancelLoadingPlayback()
+            return
+        }
         if (!ensureConnected()) return
         Log.d(TAG, "pause()")
         mediaController?.pause()
     }
 
     fun resume() {
-        if (!ensureConnected()) return
+        val load = _loadState.value
+        if (load == PlaybackLoadState.RESOLVING || load == PlaybackLoadState.BUFFERING) return
+        if (!ensureConnected()) {
+            val current = _currentSong.value
+            if (current != null && !playerHoldsCurrentSource()) {
+                startCurrentSongPlayback()
+            }
+            return
+        }
         Log.d(TAG, "resume()")
         val controller = mediaController ?: return
         if (!playerHoldsCurrentSource()) {
             startCurrentSongPlayback()
             return
+        }
+        lastEndedHandledRequestKey = null
+        if (controller.playbackState == Player.STATE_ENDED) {
+            controller.seekTo(0)
         }
         controller.play()
     }
@@ -1477,12 +1806,15 @@ class PlayerManager(private val context: Context) {
         val controller = mediaController ?: return
         val clampedPosition = positionMs.coerceIn(0, _durationMs.value.coerceAtLeast(0))
         Log.d(TAG, "seekTo: ${clampedPosition}ms")
+        // Re-anchor position tracker immediately so seek jumps never credit listening time.
+        sessionLastPositionMs = clampedPosition
         controller.seekTo(clampedPosition)
         _currentTimeMs.value = clampedPosition
         saveStateToDataStore()
     }
 
     fun clearQueue() {
+        PlaybackAudioCache.getInstance(context).setActiveSong(null)
         mediaController?.clearMediaItems()
         _currentSong.value = null
         _queue.value = emptyList()
@@ -1654,6 +1986,9 @@ class PlayerManager(private val context: Context) {
      * and it is what the listener should see within a second of pressing it.
      */
     fun enableAutoplay() {
+        scope.launch {
+            settingsDataStore.setAutoplayPreference(AutoPlayPreference.ENABLED)
+        }
         if (_autoplayEnabled.value) return
         _autoplayEnabled.value = true
         Log.d(TAG, "AUTOPLAY_STATE enabled seed=${RadioQueue.seedVideoIdOf(_currentSong.value) ?: "none"}")
@@ -1665,8 +2000,13 @@ class PlayerManager(private val context: Context) {
      * tracks the listener queued themselves are untouched.
      */
     fun disableAutoplay() {
-        if (!_autoplayEnabled.value) return
+        scope.launch {
+            settingsDataStore.setAutoplayPreference(AutoPlayPreference.DISABLED)
+        }
         _autoplayEnabled.value = false
+        autoplayJob?.cancel()
+        autoplayJob = null
+        currentAutoplayRequestId++
         clearAutoplayRegion()
         Log.d(TAG, "AUTOPLAY_STATE disabled")
     }
@@ -1680,24 +2020,44 @@ class PlayerManager(private val context: Context) {
      * on.
      */
     private fun clearAutoplayRegion() {
-        if (autoplayQueuedIds.isEmpty()) return
-        val kept = _queue.value.filterNot { it.id in autoplayQueuedIds }
-        autoplayQueuedIds.clear()
         _autoplayStatus.value = AutoPlayStatus.Idle
+        _autoplayQueuedCount.value = 0
+        if (autoplayQueuedIds.isEmpty() && _queueEntries.value.none { it.tier == QueueTier.AUTOPLAY }) return
 
         val current = _currentSong.value
-        // Switching the feature off must not change what is playing, and must
-        // not leave the queue without the track the player is on.
-        _queue.value = if (current != null && kept.none { it.id == current.id }) {
-            listOf(current) + kept
-        } else {
-            kept
+        val oldQueue = _queue.value
+        val oldEntries = _queueEntries.value
+
+        val keptEntries = oldEntries.filter { entry ->
+            entry.song.id == current?.id || entry.tier != QueueTier.AUTOPLAY
         }
+        val keptSongs = keptEntries.map { it.song }
+
+        autoplayQueuedIds.clear()
+        _queueEntries.value = keptEntries
+        _queue.value = keptSongs
+
         if (current != null) {
-            currentQueueIndex = _queue.value.indexOfFirst { it.id == current.id }.coerceAtLeast(0)
+            currentQueueIndex = keptSongs.indexOfFirst { it.id == current.id }.coerceAtLeast(0)
         }
-        Log.d(TAG, "AUTOPLAY_REGION_CLEARED queueSize=${_queue.value.size}")
+
+        try {
+            mediaController?.let { controller ->
+                val currentMediaId = current?.id
+                for (i in (controller.mediaItemCount - 1) downTo 0) {
+                    val item = controller.getMediaItemAt(i)
+                    if (item.mediaId != currentMediaId && oldQueue.any { it.id == item.mediaId && it.id !in keptSongs.map { s -> s.id } }) {
+                        controller.removeMediaItem(i)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "clearAutoplayRegion: controller update failed ${e.message}")
+        }
+
+        saveStateToDataStore()
         updatePreloadManager()
+        Log.d(TAG, "AUTOPLAY_REGION_CLEARED queueSize=${_queue.value.size}")
     }
 
     /**
@@ -1718,7 +2078,11 @@ class PlayerManager(private val context: Context) {
         if (_autoplayStatus.value is AutoPlayStatus.Idle || _autoplayStatus.value is AutoPlayStatus.Failed) {
             _autoplayStatus.value = AutoPlayStatus.Loading
         }
-        scope.launch { topUpAutoplay(force) }
+        autoplayJob?.cancel()
+        val reqId = ++currentAutoplayRequestId
+        autoplayJob = scope.launch {
+            topUpAutoplay(force, reqId)
+        }
     }
 
     /**
@@ -1731,20 +2095,23 @@ class PlayerManager(private val context: Context) {
      *
      * @return how many suggestions were added.
      */
-    private suspend fun topUpAutoplay(force: Boolean): Int = autoplayLock.withLock {
-        if (!_autoplayEnabled.value) return@withLock 0
+    private suspend fun topUpAutoplay(force: Boolean, reqId: Long = currentAutoplayRequestId): Int = autoplayLock.withLock {
+        if (!_autoplayEnabled.value || reqId != currentAutoplayRequestId) {
+            _autoplayStatus.value = AutoPlayStatus.Idle
+            return@withLock 0
+        }
 
         val song = _currentSong.value
-        val seed = RadioQueue.seedVideoIdOf(song)
+        val seedIdentity = RadioQueue.seedVideoIdOf(song) ?: song?.id
         val playingGenerated = song != null && song.id in autoplayQueuedIds
 
-        if (seed != autoplaySeedVideoId) {
-            Log.d(TAG, "AUTOPLAY_SEED_CHANGED from=${autoplaySeedVideoId ?: "none"} to=${seed ?: "none"}")
+        if (seedIdentity != autoplaySeedVideoId) {
+            Log.d(TAG, "AUTOPLAY_SEED_CHANGED from=${autoplaySeedVideoId ?: "none"} to=${seedIdentity ?: "none"}")
             // A manual pick invalidates the old chain: suggestions generated for
             // a different track are not suggestions for this one. A suggestion
             // simply finishing does not — that chain is still walking.
             if (!playingGenerated && autoplaySeedVideoId != null) clearAutoplayRegion()
-            autoplaySeedVideoId = seed
+            autoplaySeedVideoId = seedIdentity
         }
 
         val remaining = RadioQueue.remainingSuggestions(
@@ -1756,9 +2123,9 @@ class PlayerManager(private val context: Context) {
         }
         if (remaining >= RadioQueue.MAX_PENDING) return@withLock 0
 
-        Log.d(TAG, "AUTOPLAY_REQUEST seed=${seed ?: "local"} remaining=$remaining force=$force")
-        val added = fetchAutoplayBatch(seed, song)
-        if (added == 0) Log.d(TAG, "AUTOPLAY_EXHAUSTED seed=${seed ?: "local"}")
+        Log.d(TAG, "AUTOPLAY_REQUEST seed=${seedIdentity ?: "none"} remaining=$remaining force=$force")
+        val added = fetchAutoplayBatch(seedIdentity, song, reqId)
+        if (added == 0) Log.d(TAG, "AUTOPLAY_EXHAUSTED seed=${seedIdentity ?: "none"}")
         added
     }
 
@@ -1773,11 +2140,13 @@ class PlayerManager(private val context: Context) {
     private suspend fun fetchAutoplayBatch(
         seedVideoId: String?,
         seedSong: SongEntity?,
+        reqId: Long = currentAutoplayRequestId,
     ): Int = withContext(Dispatchers.IO) {
-        if (seedSong == null) return@withContext 0
+        if (seedSong == null || !_autoplayEnabled.value || reqId != currentAutoplayRequestId) return@withContext 0
 
+        val knownSongs = _queue.value
         val known = buildSet {
-            _queue.value.forEach { add(it.id) }
+            knownSongs.forEach { add(it.id) }
             addAll(autoplayQueuedIds)
             addAll(autoplayPlayedIds)
             _history.value.forEach { add(it.id) }
@@ -1787,14 +2156,16 @@ class PlayerManager(private val context: Context) {
             addAll(removedThisSession)
         }
 
-        val outcome = if (seedVideoId != null) {
-            autoPlayEngine.radioSuggestions(seedVideoId, known)
-        } else {
-            // Local playback: there is no radio to ask, so the local generator
-            // stands in. Its output never mixes into a remote chain — see
-            // [RadioQueue.filterSuggestions].
-            listOfNotNull(autoPlayEngine.localSuggestion(autoplayLocalAction, seedSong, known))
-                .let { RadioOutcome.Tracks(it) }
+        val outcome = autoPlayEngine.suggestionsForTrack(
+            seedSong = seedSong,
+            knownIds = known,
+            knownSongs = knownSongs,
+        )
+
+        // Cancel / reject if disabled or superseded while network fetch was running
+        if (!_autoplayEnabled.value || reqId != currentAutoplayRequestId) {
+            Log.d(TAG, "AUTOPLAY_BATCH_REJECTED: disabled or superseded during fetch")
+            return@withContext 0
         }
 
         val suggestions = when (outcome) {
@@ -1805,7 +2176,9 @@ class PlayerManager(private val context: Context) {
                 // exhausted radio, and "Retry" keeps manual playback whole
                 // either way (spec 71).
                 withContext(Dispatchers.Main) {
-                    _autoplayStatus.value = AutoPlayStatus.Failed("Couldn't load AutoPlay")
+                    if (_autoplayEnabled.value && reqId == currentAutoplayRequestId) {
+                        _autoplayStatus.value = AutoPlayStatus.Failed("Couldn't load AutoPlay")
+                    }
                 }
                 return@withContext 0
             }
@@ -1813,12 +2186,15 @@ class PlayerManager(private val context: Context) {
 
         if (suggestions.isEmpty()) {
             withContext(Dispatchers.Main) {
-                _autoplayStatus.value = AutoPlayStatus.Ready(emptyList())
+                if (_autoplayEnabled.value && reqId == currentAutoplayRequestId) {
+                    _autoplayStatus.value = AutoPlayStatus.Ready(emptyList())
+                }
             }
             return@withContext 0
         }
 
         val q = _queue.value
+        val entries = _queueEntries.value
         val room = (RadioQueue.MAX_PENDING -
             RadioQueue.remainingSuggestions(q, currentQueueIndex, autoplayQueuedIds))
             .coerceAtLeast(0)
@@ -1839,6 +2215,12 @@ class PlayerManager(private val context: Context) {
 
         autoplayQueuedIds.addAll(additions.map { it.id })
         autoplayPlayedIds.addAll(additions.map { it.id })
+
+        val newEntries = entries.subList(0, at).toList() +
+            additions.map { QueueEntry(song = it, tier = QueueTier.AUTOPLAY, origin = PlaybackOrigin.AUTOPLAY) } +
+            entries.subList(at, entries.size)
+
+        _queueEntries.value = newEntries
         _queue.value = q.subList(0, at).toList() + additions + q.subList(at, q.size)
         withContext(Dispatchers.Main) {
             updatePreloadManager()
@@ -1873,8 +2255,11 @@ class PlayerManager(private val context: Context) {
         val current = _currentSong.value
         if (current?.id == songId) return
         val currentQueue = _queue.value
+        val currentEntries = _queueEntries.value
         val newQueue = currentQueue.filterNot { it.id == songId }
+        val newEntries = currentEntries.filterNot { it.song.id == songId }
         _queue.value = newQueue
+        _queueEntries.value = newEntries
         if (current != null) {
             currentQueueIndex = newQueue.indexOfFirst { it.id == current.id }
         }
@@ -1897,11 +2282,16 @@ class PlayerManager(private val context: Context) {
     /** Remove a specific item from the queue by its index. */
     fun removeQueueItemAt(index: Int) {
         val q = _queue.value.toMutableList()
+        val entries = _queueEntries.value.toMutableList()
         if (index in q.indices) {
             if (index == _currentQueueIndex.value) return
             
             val removed = q.removeAt(index)
+            if (index in entries.indices) {
+                entries.removeAt(index)
+            }
             _queue.value = q
+            _queueEntries.value = entries
             
             if (index < _currentQueueIndex.value) {
                 _currentQueueIndex.value -= 1
@@ -1936,34 +2326,46 @@ class PlayerManager(private val context: Context) {
     fun playNext(song: SongEntity) {
         val current = _currentSong.value
         val currentQueue = _queue.value.toMutableList()
+        val currentEntries = _queueEntries.value.toMutableList()
         var currentSongIndex = currentQueueIndex
         if (currentSongIndex < 0 || currentSongIndex >= currentQueue.size || (current != null && currentQueue[currentSongIndex].id != current.id)) {
             currentSongIndex = if (current != null) currentQueue.indexOfFirst { it.id == current.id } else 0
         }
         
+        val userEntry = QueueEntry(song = song, tier = QueueTier.USER_QUEUE, origin = PlaybackOrigin.UNKNOWN)
         if (currentSongIndex != -1) {
             // Remove existing upcoming occurrence of this song (after currentSongIndex) so it cleanly moves to next position
             val upcomingStart = currentSongIndex + 1
             if (upcomingStart < currentQueue.size) {
                 val existingUpcomingIndex = currentQueue.subList(upcomingStart, currentQueue.size).indexOfFirst { it.id == song.id }
                 if (existingUpcomingIndex != -1) {
-                    currentQueue.removeAt(upcomingStart + existingUpcomingIndex)
+                    val removeIdx = upcomingStart + existingUpcomingIndex
+                    currentQueue.removeAt(removeIdx)
+                    if (removeIdx in currentEntries.indices) {
+                        currentEntries.removeAt(removeIdx)
+                    }
                 }
             }
-            currentQueue.add(currentSongIndex + 1, song)
+            val insertIdx = (currentSongIndex + 1).coerceIn(0, currentQueue.size)
+            currentQueue.add(insertIdx, song)
+            currentEntries.add(insertIdx, userEntry)
         } else {
             currentQueue.add(0, song)
+            currentEntries.add(0, userEntry)
             currentQueueIndex = 0
         }
         // An explicit instruction: AutoPlay must never insert in front of it.
         explicitQueueIds.add(song.id)
         _queue.value = currentQueue
+        _queueEntries.value = currentEntries
         updatePreloadManager()
+        saveStateToDataStore()
         Log.d(TAG, "playNext: '${song.title}' added after index $currentSongIndex, queue size=${currentQueue.size}")
     }
 
     fun addToQueue(song: SongEntity) {
         val currentQueue = _queue.value.toMutableList()
+        val currentEntries = _queueEntries.value.toMutableList()
         // "Add to queue" means the end of the queue the listener built — which
         // is never after the suggestions AutoPlay appended. Adding past them
         // would put a deliberately chosen track behind automatically chosen
@@ -1971,24 +2373,36 @@ class PlayerManager(private val context: Context) {
         val boundary = RadioQueue.boundary(currentQueue, autoplayQueuedIds)
             .coerceIn(0, currentQueue.size)
         currentQueue.add(boundary, song)
+        currentEntries.add(boundary, QueueEntry(song = song, tier = QueueTier.USER_QUEUE, origin = PlaybackOrigin.UNKNOWN))
         explicitQueueIds.add(song.id)
         _queue.value = currentQueue
+        _queueEntries.value = currentEntries
         updatePreloadManager()
+        saveStateToDataStore()
         Log.d(TAG, "addToQueue: '${song.title}' at $boundary (autoplayRegionStartsAt=$boundary)")
     }
 
     /** Move a song within the queue from one position to another. */
     fun moveInQueue(from: Int, to: Int) {
         val q = _queue.value.toMutableList()
+        val entries = _queueEntries.value.toMutableList()
         if (from < 0 || from >= q.size || to < 0 || to >= q.size) return
         val item = q.removeAt(from)
         q.add(to, item)
         _queue.value = q
+
+        if (from in entries.indices && to <= entries.size) {
+            val entry = entries.removeAt(from)
+            entries.add(to.coerceIn(0, entries.size), entry)
+            _queueEntries.value = entries
+        }
+
         val current = _currentSong.value
         if (current != null) {
             currentQueueIndex = q.indexOfFirst { it.id == current.id }
         }
         updatePreloadManager()
+        saveStateToDataStore()
         Log.d(TAG, "moveInQueue: $from -> $to")
     }
     
@@ -1999,11 +2413,19 @@ class PlayerManager(private val context: Context) {
         
         val newQueue = currentQueue.subList(0, startIndex) + newUpcomingQueue
         _queue.value = newQueue
+        val existingEntries = _queueEntries.value
+        val headEntries = if (startIndex <= existingEntries.size) existingEntries.subList(0, startIndex) else emptyList()
+        val tailEntries = newUpcomingQueue.map { s ->
+            existingEntries.firstOrNull { it.song.id == s.id } ?: QueueEntry(song = s, tier = QueueTier.USER_QUEUE)
+        }
+        _queueEntries.value = headEntries + tailEntries
+
         val current = _currentSong.value
         if (current != null) {
             currentQueueIndex = newQueue.indexOfFirst { it.id == current.id }
         }
         updatePreloadManager()
+        saveStateToDataStore()
         Log.d(TAG, "updateUpcomingQueue: updated from index $startIndex")
     }
 
@@ -2037,8 +2459,9 @@ class PlayerManager(private val context: Context) {
      * queue snapshots.
      */
     fun appendAutoplaySuggestions(candidates: List<SongEntity>): List<SongEntity> {
-        if (candidates.isEmpty()) return emptyList()
+        if (!_autoplayEnabled.value || candidates.isEmpty()) return emptyList()
         val queued = _queue.value
+        val entries = _queueEntries.value
         val queuedIds = queued.mapTo(HashSet()) { it.id }
         val appended = mutableListOf<SongEntity>()
         for (song in candidates) {
@@ -2056,6 +2479,10 @@ class PlayerManager(private val context: Context) {
         }
         if (appended.isEmpty()) return emptyList()
 
+        val newEntries = entries + appended.map {
+            QueueEntry(song = it, tier = QueueTier.AUTOPLAY, origin = PlaybackOrigin.AUTOPLAY)
+        }
+        _queueEntries.value = newEntries
         _queue.value = queued + appended
         updatePreloadManager()
         saveStateToDataStore()
@@ -2076,16 +2503,24 @@ class PlayerManager(private val context: Context) {
     fun updateUserQueueUpcoming(newUserQueue: List<SongEntity>, startIndex: Int) {
         val current = _currentSong.value
         val q = _queue.value
+        val entries = _queueEntries.value
         if (startIndex < 0 || startIndex > q.size) return
 
         val generatedTail = q.drop(startIndex).filter { it.id in autoplayQueuedIds }
         val newQueue = q.subList(0, startIndex) + newUserQueue + generatedTail
 
+        val headEntries = if (startIndex <= entries.size) entries.subList(0, startIndex) else emptyList()
+        val userEntries = newUserQueue.map { s ->
+            entries.firstOrNull { it.song.id == s.id } ?: QueueEntry(song = s, tier = QueueTier.USER_QUEUE)
+        }
+        val tailEntries = entries.drop(startIndex).filter { it.tier == QueueTier.AUTOPLAY }
+        _queueEntries.value = headEntries + userEntries + tailEntries
         _queue.value = newQueue
         if (current != null) {
             currentQueueIndex = newQueue.indexOfFirst { it.id == current.id }
         }
         updatePreloadManager()
+        saveStateToDataStore()
         Log.d(TAG, "updateUserQueueUpcoming: from=$startIndex userSize=${newUserQueue.size} keptAutoplay=${generatedTail.size}")
     }
 
@@ -2104,6 +2539,7 @@ class PlayerManager(private val context: Context) {
             withContext(Dispatchers.Main) {
                 if (!ensureConnected()) return@withContext
                 val controller = mediaController ?: return@withContext
+                lastEndedHandledRequestKey = null
                 controller.seekTo(0)
                 controller.play()
             }
@@ -2165,17 +2601,11 @@ class PlayerManager(private val context: Context) {
             while (isActive) {
                 val controller = mediaController
                 if (controller != null && controller.isConnected) {
-                    if (controller.isPlaying) {
+                    if (controller.isPlaying && controller.playbackState == Player.STATE_READY) {
                         val pos = controller.currentPosition.coerceAtLeast(0)
                         val dur = _durationMs.value
                         _currentTimeMs.value = if (dur > 0) pos.coerceAtMost(dur) else pos
-                        // Listening time is the distance the audio itself
-                        // advanced — credited here, off the player's own
-                        // position, so buffering (position frozen) and seeks
-                        // (position jumps) credit nothing (stats spec 6/7).
                         creditPlaybackPosition(pos)
-                        // Persist periodically so a force-close mid-track still
-                        // leaves almost everything behind (stats spec 10).
                         if (currentSongAccumulatedTimeMs - sessionLoggedMs >= ListeningSession.PERIODIC_FLUSH_MS) {
                             flushListeningSession("periodic")
                         }
@@ -2267,7 +2697,9 @@ class PlayerManager(private val context: Context) {
         val deltaSec = deltaMs / 1000
         val totalSec = totalMs / 1000
         sessionLoggedMs = totalMs
-        if (completed || skipped) sessionClosed = true
+        val isTerminal = completed || skipped
+        if (isTerminal) sessionClosed = true
+        val earnedPlay = ListeningSession.countsAsPlay(completed, skipped, totalSec)
 
         // The timeline row this session belongs to, captured now.
         val historyRowId = currentHistoryRowId
@@ -2276,21 +2708,20 @@ class PlayerManager(private val context: Context) {
         val action = retentionManager.processTrackEnd(totalMs, _durationMs.value)
 
         scope.launch(Dispatchers.IO) {
-            // The whole identity snapshot goes with the event, so a streamed
-            // track that was never persisted to `songs` still counts in the
-            // aggregates and still shows its artwork (spec 12/13).
-            listeningRepo.logEvent(track, reason, deltaSec, completed = completed, skipped = skipped)
-            GratiaApp.instance.database.songDao().incrementListenTime(track.id, deltaMs)
-            // A play is counted only when the track was genuinely heard: it
-            // either ran to the end, or was skipped after a meaningful listen
-            // ([ListeningSession.countsAsPlay]). The session-close guard above
-            // means the terminal flush happens exactly once per track, so the
-            // count can never be incremented twice for one hearing.
-            if (ListeningSession.countsAsPlay(completed, skipped, totalSec)) {
+            listeningRepo.logEvent(
+                track,
+                reason,
+                deltaSec,
+                completed = completed,
+                skipped = skipped,
+                qualifiedPlay = earnedPlay,
+            )
+            if (deltaMs > 0L) {
+                GratiaApp.instance.database.songDao().incrementListenTime(track.id, deltaMs)
+            }
+            if (earnedPlay) {
                 GratiaApp.instance.database.songDao().incrementPlayCount(track.id)
             }
-            // The timeline row for this play gets the same truth: what was
-            // actually listened to, and whether the track ran through.
             historyRowId?.let { rowId ->
                 runCatching { historyRepo.updateListening(rowId, totalSec, completed) }
             }
@@ -2387,11 +2818,11 @@ class PlayerManager(private val context: Context) {
     /** The per-network quality setting for the connection in hand. */
     private suspend fun effectiveQualitySetting(): String {
         val settings = com.gratia.music.data.SettingsDataStore(context)
-        return if (com.gratia.music.data.network.NetworkMonitor.isMetered()) {
-            settings.mobileQualityFlow.first()
-        } else {
-            settings.wifiQualityFlow.first()
-        }
+        return StreamingQualityPolicy.resolveForNetwork(
+            isMetered = com.gratia.music.data.network.NetworkMonitor.isMetered(),
+            wifiSetting = settings.wifiQualityFlow.first(),
+            mobileSetting = settings.mobileQualityFlow.first(),
+        ).key
     }
 
     /**
@@ -2531,27 +2962,43 @@ fun SongEntity.toMediaItem(): MediaItem {
     val metadataBuilder = androidx.media3.common.MediaMetadata.Builder()
         .setTitle(title)
         .setArtist(artist)
-        .setAlbumTitle(album ?: "Gratia")
 
-    val artwork = artworkUrl ?: coverArtPath
-    if (!artwork.isNullOrBlank()) {
-        try {
-            val uriString = if (artwork.startsWith("content://") || artwork.startsWith("http")) {
-                artwork
-            } else {
-                "file://${artwork}"
-            }
-            metadataBuilder.setArtworkUri(android.net.Uri.parse(uriString))
-        } catch (e: Exception) {
-            // Ignore invalid URIs
-        }
-    }
+    album?.takeIf { it.isNotBlank() }?.let { metadataBuilder.setAlbumTitle(it) }
+    resolveMediaArtworkUri(this)?.let { metadataBuilder.setArtworkUri(it) }
 
     return MediaItem.Builder()
         .setUri(android.net.Uri.parse(uri))
         .setMediaId(id)
+        .apply {
+            if (uri.startsWith("http", ignoreCase = true)) {
+                setCustomCacheKey(PlaybackAudioCache.cacheKeyForSongId(id))
+            }
+        }
         .setMediaMetadata(metadataBuilder.build())
         .build()
+}
+
+private fun resolveMediaArtworkUri(song: SongEntity): android.net.Uri? {
+    val artwork = com.gratia.music.artwork.ArtworkResolver.default.bestDisplayModelForSong(
+        song = song,
+        requestedPx = com.gratia.music.artwork.ArtworkQuality.MEDIUM.maxPx,
+        isOnline = com.gratia.music.data.network.NetworkMonitor.isOnline.value,
+    )?.rawSource ?: song.artworkUrl ?: song.coverArtPath
+    if (artwork.isNullOrBlank()) return null
+    return runCatching {
+        when {
+            artwork.startsWith("http", ignoreCase = true) -> {
+                val sized = com.gratia.music.artwork.ArtworkUrlTransformer.transformForBucket(
+                    artwork,
+                    com.gratia.music.artwork.ArtworkQuality.MEDIUM.maxPx,
+                ) ?: artwork
+                android.net.Uri.parse(sized)
+            }
+            artwork.startsWith("content://") || artwork.startsWith("file://") ->
+                android.net.Uri.parse(artwork)
+            else -> android.net.Uri.fromFile(java.io.File(artwork))
+        }
+    }.getOrNull()
 }
 
 enum class RepeatMode {

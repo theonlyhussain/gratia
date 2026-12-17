@@ -38,7 +38,7 @@ object ArtistInfoRepository {
     private const val TAG = "ArtistInfoRepository"
 
     suspend fun getArtistInfo(artistName: String): ArtistInfo? = withContext(Dispatchers.IO) {
-        if (artistName.isBlank() || artistName == "<unknown>") return@withContext null
+        if (com.gratia.music.utils.ArtistParser.isUnknownArtistName(artistName)) return@withContext null
 
         val context = GratiaApp.instance.applicationContext
         val cacheDir = File(context.filesDir, "artist_info_cache")
@@ -66,8 +66,9 @@ object ArtistInfoRepository {
         
         val settings = SettingsDataStore(context)
         val onlineEnabled = settings.onlineDataEnabledFlow.first()
-        
-        if (!onlineEnabled) {
+        val isOnline = com.gratia.music.data.network.NetworkMonitor.isOnline.value
+
+        if (!onlineEnabled || !isOnline) {
             return@withContext cachedInfo
         }
 
@@ -78,7 +79,7 @@ object ArtistInfoRepository {
         // Wikipedia runs regardless and the pieces merge independently.
         try {
             val encodedQuery = URLEncoder.encode(artistName, "UTF-8")
-            val urlString = "https://api.deezer.com/search/artist?q=$encodedQuery&limit=1"
+            val urlString = "https://api.deezer.com/search/artist?q=$encodedQuery&limit=10"
             
             val url = URL(urlString)
             val connection = url.openConnection() as HttpURLConnection
@@ -92,32 +93,59 @@ object ArtistInfoRepository {
                 val dataArray = json.optJSONArray("data")
                 
                 if (dataArray != null && dataArray.length() > 0) {
-                    val firstResult = dataArray.getJSONObject(0)
-                    
-                    val name = firstResult.optString("name", artistName)
-                    val pictureXl = firstResult.optString("picture_xl", "")
-                        .takeIf { it.isNotEmpty() }
-                        ?: firstResult.optString("picture_medium", "")
-                            .takeIf { it.isNotEmpty() }
-                    // Deezer's own field is a follower count — it is never a
-                    // "monthly listeners" figure, and it is omitted rather
-                    // than relabelled when absent (artist spec 2/3).
-                    val nbFan = firstResult.optInt("nb_fan", 0).takeIf { it > 0 }
-                    
-                    // We consider an artist "verified" if they have a non-trivial amount of fans on Deezer
-                    val isVerified = (nbFan ?: 0) > 1000 
-                    
-                    info = ArtistInfo(
-                        name = name,
-                        pictureUrl = pictureXl,
-                        fanCount = nbFan,
-                        isVerified = isVerified,
-                        biography = null
-                    )
+                    var bestObj: JSONObject? = null
+                    var bestScore = -1f
+                    for (i in 0 until dataArray.length()) {
+                        val cand = dataArray.optJSONObject(i) ?: continue
+                        val candName = cand.optString("name", "")
+                        val match = com.gratia.music.artwork.ArtworkTrackMatcher.matchArtist(artistName, candName)
+                        val pic = cand.optString("picture_xl", "").ifEmpty { cand.optString("picture_big", "") }
+                        val validPicScore = if (com.gratia.music.artwork.DeezerArtworkProvider.isValidDeezerCoverUrl(pic)) 0.05f else 0f
+                        val score = match.confidence + validPicScore
+                        if (match.accepted && score > bestScore) {
+                            bestScore = score
+                            bestObj = cand
+                        }
+                    }
+                    val chosen = bestObj
+                    if (chosen != null) {
+                        val name = chosen.optString("name", artistName)
+                        val pictureXl = chosen.optString("picture_xl", "")
+                            .takeIf { com.gratia.music.artwork.DeezerArtworkProvider.isValidDeezerCoverUrl(it) }
+                            ?: chosen.optString("picture_medium", "")
+                                .takeIf { com.gratia.music.artwork.DeezerArtworkProvider.isValidDeezerCoverUrl(it) }
+                        val nbFan = chosen.optInt("nb_fan", 0).takeIf { it > 0 }
+                        val isVerified = (nbFan ?: 0) > 1000
+
+                        info = ArtistInfo(
+                            name = name,
+                            pictureUrl = pictureXl,
+                            fanCount = nbFan,
+                            isVerified = isVerified,
+                            biography = null
+                        )
+                    }
                 }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to fetch artist info: ${e.message}")
+        }
+
+        // Fallback to centralized genuine artist portrait resolution (Wikipedia / YTM artist portrait)
+        // when Deezer has no accepted match or lacks an artist photograph.
+        if (info?.pictureUrl.isNullOrBlank()) {
+            val fallbackUrl = runCatching {
+                com.gratia.music.data.network.ArtistImageFetcher.getArtistPictureUrl(artistName)
+            }.getOrNull()
+            if (!fallbackUrl.isNullOrBlank()) {
+                info = info?.copy(pictureUrl = fallbackUrl) ?: ArtistInfo(
+                    name = artistName,
+                    pictureUrl = fallbackUrl,
+                    fanCount = null,
+                    isVerified = false,
+                    biography = null,
+                )
+            }
         }
 
         // Biography is its own request with its own success: an artist page
@@ -146,65 +174,18 @@ object ArtistInfoRepository {
         return@withContext info
     }
 
-    suspend fun getTrackContributors(title: String, artist: String): List<ContributorInfo> = withContext(Dispatchers.IO) {
-        if (title.isBlank() || artist.isBlank()) return@withContext emptyList()
-        val contributors = mutableListOf<ContributorInfo>()
-        try {
-            val cleanTitle = title.replace(Regex("(?i)\\s*\\(.*?\\)"), "").trim()
-            val cleanArtist = artist.split(",")[0].split("&")[0].trim()
-            
-            val query = "artist:\"$cleanArtist\" track:\"$cleanTitle\""
-            val encodedQuery = URLEncoder.encode(query, "UTF-8")
-            val searchUrl = "https://api.deezer.com/search?q=$encodedQuery&limit=1"
-            
-            val url = URL(searchUrl)
-            val connection = url.openConnection() as HttpURLConnection
-            connection.requestMethod = "GET"
-            connection.setRequestProperty("User-Agent", "Mozilla/5.0")
-            connection.connectTimeout = 5000
-            connection.readTimeout = 5000
-
-            if (connection.responseCode == HttpURLConnection.HTTP_OK) {
-                val responseText = connection.inputStream.bufferedReader().use { it.readText() }
-                val json = JSONObject(responseText)
-                val dataArray = json.optJSONArray("data")
-                
-                if (dataArray != null && dataArray.length() > 0) {
-                    val trackId = dataArray.getJSONObject(0).optLong("id")
-                    
-                    val trackUrl = URL("https://api.deezer.com/track/$trackId")
-                    val trackConnection = trackUrl.openConnection() as HttpURLConnection
-                    trackConnection.requestMethod = "GET"
-                    trackConnection.setRequestProperty("User-Agent", "Mozilla/5.0")
-                    trackConnection.connectTimeout = 5000
-                    trackConnection.readTimeout = 5000
-                    
-                    if (trackConnection.responseCode == HttpURLConnection.HTTP_OK) {
-                        val trackResponseText = trackConnection.inputStream.bufferedReader().use { it.readText() }
-                        val trackJson = JSONObject(trackResponseText)
-                        val contributorsArray = trackJson.optJSONArray("contributors")
-                        
-                        if (contributorsArray != null) {
-                            for (i in 0 until contributorsArray.length()) {
-                                val cObj = contributorsArray.getJSONObject(i)
-                                val id = cObj.optLong("id")
-                                val name = cObj.optString("name", "")
-                                val role = cObj.optString("role", "Unknown")
-                                val pictureXl = cObj.optString("picture_xl", "").takeIf { it.isNotEmpty() }
-                                    ?: cObj.optString("picture_medium", "").takeIf { it.isNotEmpty() }
-                                
-                                if (name.isNotBlank()) {
-                                    contributors.add(ContributorInfo(id, name, pictureXl, role))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to fetch track contributors: ${e.message}")
-        }
-        return@withContext contributors
+    suspend fun getTrackContributors(
+        title: String,
+        artist: String,
+        isrc: String? = null,
+        durationMs: Long? = null,
+    ): List<ContributorInfo> = withContext(Dispatchers.IO) {
+        TrackCreditsRepository.getValidatedContributors(
+            title = title,
+            artist = artist,
+            isrc = isrc,
+            durationMs = durationMs,
+        )
     }
 
     suspend fun updateLocalBiography(artistName: String, biography: String?) = withContext(Dispatchers.IO) {

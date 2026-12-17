@@ -38,9 +38,9 @@ class ArtworkSizeMapper : Mapper<String, String> {
             size.height.pxOrElse { 0 }
         ).takeIf { it > 0 } ?: DEFAULT_ARTWORK_PX
 
-        val upgraded = upgradedArtworkUrl(data, resolved)
+        val upgraded = com.gratia.music.artwork.ArtworkUrlTransformer.upgradeForBucket(data, resolved) ?: data
         // Returning null means "no change" to Coil, which is cheaper than
         // handing back an identical string and letting it re-parse.
-        return if (upgraded != null && upgraded != data) upgraded else null
+        return if (upgraded != data) upgraded else null
     }
 }

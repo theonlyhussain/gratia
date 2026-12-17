@@ -145,13 +145,14 @@ enum class SearchFilter(val label: String, val params: String?) {
     PLAYLISTS("Playlists", "EgWKAQIoAWoKEAkQChAFEAMQBA=="),
 }
 
-/** A card in a home-feed carousel: either a track (videoId) or an album/playlist (browseId). */
+/** A card in a home-feed carousel: either a track (videoId) or an album/playlist/artist (browseId). */
 data class ShelfItem(
     val title: String,
     val subtitle: String,
     val thumbnailUrl: String?,
     val videoId: String?,
     val browseId: String?,
+    val pageType: String? = null,
 )
 
 /**

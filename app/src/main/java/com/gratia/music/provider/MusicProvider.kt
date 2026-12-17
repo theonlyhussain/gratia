@@ -12,7 +12,7 @@ interface MusicProvider {
     suspend fun getLyrics(trackId: String): RemoteLyrics?
     suspend fun getRelatedTracks(trackId: String): List<RemoteTrack>
     suspend fun getHome(limit: Int = 5): List<RemoteHomeSection>
-    suspend fun resolvePlayback(trackId: String): PlaybackSource?
+    suspend fun resolvePlayback(trackId: String, maxKbps: Int = Int.MAX_VALUE): PlaybackSource?
 
     /**
      * The Explore / Moods & genres landing categories. Defaults to none so a

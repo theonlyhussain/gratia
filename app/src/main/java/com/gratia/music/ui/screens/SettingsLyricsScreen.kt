@@ -21,11 +21,6 @@ import kotlinx.coroutines.launch
  * Lyrics preferences, on their own screen rather than buried at the bottom of
  * Playback.
  *
- * Lyrics have enough knobs now — word animation, motion, focus blur, the scroll
- * debug overlay — that a shared page made them read as an afterthought to
- * crossfade and quality. They get their own section, in the order a listener
- * meets them: how lyrics animate, how they settle, how far-out ones look.
- *
  * Every switch here controls *presentation only*. None of them turns off
  * synchronisation, word timing, auto-scroll or the active-line highlight.
  */
@@ -40,7 +35,7 @@ fun SettingsLyricsScreen(
     val animatedWordLyrics by settingsDataStore.animatedWordLyricsFlow.collectAsState(initial = true)
     val reduceAnimation by settingsDataStore.reduceAnimationFlow.collectAsState(initial = false)
     val blurUnfocusedLyrics by settingsDataStore.blurUnfocusedLyricsFlow.collectAsState(initial = true)
-    val lyricsScrollDebug by settingsDataStore.lyricsScrollDebugFlow.collectAsState(initial = false)
+    val lyricsPlusEnabled by settingsDataStore.lyricsPlusEnabledFlow.collectAsState(initial = true)
 
     LazyColumn(
         modifier = Modifier
@@ -93,11 +88,12 @@ fun SettingsLyricsScreen(
                     }
                 )
             }
+        }
 
-            Spacer(Modifier.height(24.dp))
-
+        item {
+            Spacer(Modifier.height(20.dp))
             GratiaText(
-                text = "DEVELOPER",
+                text = "EXPERIMENTAL SOURCES",
                 style = GratiaTheme.typography.caption,
                 color = GratiaTheme.colors.textSecondary,
                 modifier = Modifier.padding(start = 32.dp, bottom = 8.dp)
@@ -105,11 +101,11 @@ fun SettingsLyricsScreen(
 
             LyricsSectionCard {
                 LyricsSwitchRow(
-                    title = "Lyrics scroll debug",
-                    subtitle = "Overlay the safe band, the lines being sung and the scroll the follow would make.",
-                    checked = lyricsScrollDebug,
+                    title = "LyricsPlus community mirrors",
+                    subtitle = "Syllable-synced fallback (#5 in priority) using community mirror failover.",
+                    checked = lyricsPlusEnabled,
                     onCheckedChange = { enabled ->
-                        scope.launch { settingsDataStore.setLyricsScrollDebug(enabled) }
+                        scope.launch { settingsDataStore.setLyricsPlusEnabled(enabled) }
                     }
                 )
             }

@@ -104,9 +104,17 @@ fun rememberArtworkMesh(
 
     LaunchedEffect(imageUrl, artPx) {
         if (imageUrl == null || mesh != null) return@LaunchedEffect
+        val bucketPx = com.gratia.music.artwork.ArtworkQuality.snapToBucket(artPx)
+        val bucketKey = com.gratia.music.artwork.ArtworkUrlTransformer.bucketCacheKey(imageUrl, bucketPx)
         val request = ImageRequest.Builder(context)
-            .data(artworkAtSize(imageUrl, artPx))
+            .data(com.gratia.music.artwork.ArtworkUrlTransformer.transformForBucket(imageUrl, bucketPx))
             .size(MESH_PX)
+            .apply {
+                if (bucketKey != null) {
+                    diskCacheKey(bucketKey)
+                    memoryCacheKey(coil.memory.MemoryCache.Key("$bucketKey#mesh"))
+                }
+            }
             .allowHardware(false) // the sleeve has to be read back pixel by pixel
             .build()
         // Tried more than once, because this effect is keyed on the artwork and

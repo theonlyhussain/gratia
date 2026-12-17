@@ -1,8 +1,10 @@
 package com.gratia.music.data.repository
 
 import com.gratia.music.data.dao.SongDao
+import com.gratia.music.data.metadata.GenreNormalizer
 import com.gratia.music.data.model.SongEntity
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 
 class SongRepository(private val songDao: SongDao) {
 
@@ -13,6 +15,13 @@ class SongRepository(private val songDao: SongDao) {
     suspend fun getSongById(id: String): SongEntity? = songDao.getSongById(id)
 
     suspend fun getSongByLocalUri(localUri: String): SongEntity? = songDao.getSongByLocalUri(localUri)
+
+    suspend fun getSongByDownloadPath(downloadPath: String): SongEntity? = songDao.getSongByDownloadPath(downloadPath)
+
+    suspend fun getSongByStoragePath(storagePath: String): SongEntity? = songDao.getSongByStoragePath(storagePath)
+
+    suspend fun countSongsUsingCoverArt(coverPath: String, excludeSongId: String): Int =
+        songDao.countSongsUsingCoverArt(coverPath, excludeSongId)
 
     fun getSongByIdFlow(id: String): Flow<SongEntity?> = songDao.getSongByIdFlow(id)
     
@@ -57,6 +66,16 @@ class SongRepository(private val songDao: SongDao) {
 
     suspend fun insertSong(song: SongEntity) = songDao.insertSong(song)
 
+    suspend fun insertSongIfAbsent(song: SongEntity) = songDao.insertSongIfAbsent(song)
+
+    suspend fun markDownloadComplete(
+        id: String,
+        downloadPath: String,
+        fileSizeBytes: Long,
+        format: String?,
+        bitrate: Int?,
+    ) = songDao.markDownloadComplete(id, downloadPath, fileSizeBytes, format, bitrate)
+
     suspend fun updateSong(song: SongEntity) = songDao.updateSong(song)
 
     suspend fun deleteSong(song: SongEntity) = songDao.deleteSong(song)
@@ -85,12 +104,18 @@ class SongRepository(private val songDao: SongDao) {
     suspend fun updateCoverArt(id: String, path: String, source: String) =
         songDao.updateCoverArt(id, path, source)
 
-    suspend fun updateGenre(id: String, genre: String) =
-        songDao.updateGenre(id, genre)
+    suspend fun updateGenre(id: String, genre: String) {
+        val normalized = GenreNormalizer.normalizeStoredTag(genre) ?: return
+        songDao.updateGenre(id, normalized)
+    }
 
-    fun getDistinctGenres(): Flow<List<String>> = songDao.getDistinctGenres()
+    fun getDistinctGenres(): Flow<List<String>> = songDao.getAllSongs().map { songs ->
+        GenreNormalizer.groupSongsByGenre(songs).map { it.first }
+    }
 
-    fun getSongsByGenre(genre: String): Flow<List<SongEntity>> = songDao.getSongsByGenre(genre)
+    fun getSongsByGenre(genre: String): Flow<List<SongEntity>> = songDao.getAllSongs().map { songs ->
+        GenreNormalizer.songsMatchingGenre(songs, genre)
+    }
 
     suspend fun getRandomSongByGenreExcludingArtist(genre: String, excludedArtist: String): SongEntity? = songDao.getRandomSongByGenreExcludingArtist(genre, excludedArtist)
 

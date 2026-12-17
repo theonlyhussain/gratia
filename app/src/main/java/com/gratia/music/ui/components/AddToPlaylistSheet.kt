@@ -34,12 +34,13 @@ fun AddToPlaylistSheet(
     val playlists by playlistDao.getAllPlaylists().collectAsState(initial = emptyList())
     val scope = rememberCoroutineScope()
     val snackbarHostState = LocalSnackbarHostState.current
+    val context = androidx.compose.ui.platform.LocalContext.current
     
     var showCreateDialog by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = GratiaTheme.colors.surface,
+        containerColor = com.gratia.music.ui.glass.LiquidGlassOverlayContainerColor(GratiaTheme.colors.surface),
         dragHandle = { BottomSheetDefaults.DragHandle(color = GratiaTheme.colors.glassBorder) }
     ) {
         Column(
@@ -96,7 +97,6 @@ fun AddToPlaylistSheet(
             LazyColumn {
                 items(playlists) { playlist ->
                     val songs by playlistDao.getSongsForPlaylist(playlist.id).collectAsState(initial = emptyList())
-                    val paths = songs.take(4).map { it.coverArtPath }
                     
                     Row(
                         modifier = Modifier
@@ -134,10 +134,12 @@ fun AddToPlaylistSheet(
                             .padding(horizontal = 24.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        CollageArtwork(
-                            paths = paths,
+                        PlaylistArtwork(
+                            playlist = playlist,
+                            songs = songs,
                             size = 56.dp,
-                            cornerRadius = 12.dp
+                            cornerRadius = 12.dp,
+                            sizePx = ROW_ARTWORK_PX,
                         )
                         Spacer(Modifier.width(16.dp))
                         Column {
@@ -168,7 +170,17 @@ fun AddToPlaylistSheet(
                 scope.launch {
                     val newId = java.util.UUID.randomUUID().toString()
                     val now = System.currentTimeMillis()
-                    val newPlaylist = PlaylistEntity(id = newId, name = name, createdAt = now, updatedAt = now)
+                    val savedCover = uri?.let {
+                        PlaylistCoverStorage.persistCustomCover(context, newId, it)
+                    }
+                    val newPlaylist = PlaylistEntity(
+                        id = newId,
+                        name = name,
+                        description = description.ifBlank { null },
+                        coverArtUri = savedCover,
+                        createdAt = now,
+                        updatedAt = now,
+                    )
                     playlistDao.insertPlaylist(newPlaylist)
                     
                     // Same rule as the list above: the song row must exist

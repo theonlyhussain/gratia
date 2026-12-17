@@ -46,7 +46,13 @@ fun TopPickCard(
     ) {
         if (hasCover) {
             AsyncImage(
-                model = rememberArtworkRequest(song.coverArtPath, 480, crossfadeMs = 300),
+                model = rememberArtworkRequest(
+                    song.coverArtPath,
+                    MEDIUM_ARTWORK_PX,
+                    crossfadeMs = 300,
+                    fallbackUrl = song.artworkUrl,
+                    coverSource = song.coverSource,
+                ),
                 contentDescription = "${song.title} cover art",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()

@@ -65,7 +65,8 @@ fun SleepTimerSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = GratiaTheme.colors.surface,
+        containerColor = com.gratia.music.ui.glass.LiquidGlassOverlayContainerColor(GratiaTheme.colors.surface),
+        scrimColor = Color.Black.copy(alpha = 0.55f),
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         dragHandle = {
             Box(
@@ -329,7 +330,7 @@ fun SleepTimerSheet(
                     Text("Cancel", color = GratiaTheme.colors.textSecondary)
                 }
             },
-            containerColor = GratiaTheme.colors.surface
+            containerColor = com.gratia.music.ui.glass.LiquidGlassOverlayContainerColor(GratiaTheme.colors.surface)
         )
     }
 }

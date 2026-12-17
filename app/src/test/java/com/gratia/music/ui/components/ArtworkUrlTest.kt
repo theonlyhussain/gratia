@@ -33,14 +33,14 @@ class ArtworkUrlTest {
     @Test
     fun `raises a thumbnail token to the drawn size`() {
         assertEquals(
-            "https://lh3.googleusercontent.com/abc=w1080-h1080-l90-rj",
+            "https://lh3.googleusercontent.com/abc=w1200-h1200-l90-rj",
             upgradedArtworkUrl(cover, 1080)
         )
     }
 
     @Test
     fun `never downgrades below the size a url already names`() {
-        // A 544px asset drawn in a 320px row keeps its 544px rendition.
+        // A 544px asset drawn in a 256px row keeps its 544px rendition.
         assertEquals(
             "https://lh3.googleusercontent.com/x=w544-h544",
             upgradedArtworkUrl("https://lh3.googleusercontent.com/x=w544-h544", ROW_ARTWORK_PX)
@@ -50,7 +50,7 @@ class ArtworkUrlTest {
     @Test
     fun `upgrades a pair token with a single-token request`() {
         assertEquals(
-            "https://lh3.ggpht.com/x=s1080-c",
+            "https://lh3.ggpht.com/x=s1200-c",
             upgradedArtworkUrl("https://lh3.ggpht.com/x=s100-c", 1080)
         )
     }
@@ -71,20 +71,36 @@ class ArtworkUrlTest {
     @Test
     fun `at-size clamps an oversized request to the host ceiling`() {
         assertEquals(
-            "https://lh3.googleusercontent.com/abc=w2260-h2260-l90-rj",
+            "https://lh3.googleusercontent.com/abc=w2400-h2400-l90-rj",
             artworkAtSize(cover, 99_999)
         )
     }
 
     @Test
-    fun `cache key strips the size token so one asset is one entry`() {
+    fun `cache key normalizes canonical asset identity across size tokens`() {
         assertEquals(
-            "https://lh3.googleusercontent.com/abc-l90-rj",
+            "https://lh3.googleusercontent.com/abc",
             artworkCacheKey(cover)
         )
         assertEquals(
-            "https://lh3.ggpht.com/x-c",
+            artworkCacheKey(cover),
+            artworkCacheKey("https://lh3.googleusercontent.com/abc=w1200-h1200-l90-rj")
+        )
+        assertEquals(
+            "https://lh3.ggpht.com/x",
             artworkCacheKey("https://lh3.ggpht.com/x=s100-c")
+        )
+    }
+
+    @Test
+    fun `bucket cache keys isolate small thumbnails from expanded player`() {
+        assertEquals(
+            "https://lh3.googleusercontent.com/abc#b256",
+            artworkBucketCacheKey(cover, ROW_ARTWORK_PX)
+        )
+        assertEquals(
+            "https://lh3.googleusercontent.com/abc#b1200",
+            artworkBucketCacheKey(cover, PLAYER_ARTWORK_PX)
         )
     }
 

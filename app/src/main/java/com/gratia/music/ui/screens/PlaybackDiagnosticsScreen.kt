@@ -18,20 +18,26 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.gratia.music.BuildConfig
 import com.gratia.music.data.SettingsDataStore
 import com.gratia.music.data.model.musicSource
+import com.gratia.music.data.network.NetworkMonitor
 import com.gratia.music.player.PlayerViewModel
+import com.gratia.music.player.StreamingQualityPolicy
+import kotlinx.coroutines.launch
 import com.gratia.music.ui.theme.GratiaTheme
 import com.gratia.music.ui.theme.Inter
 import com.gratia.music.ui.theme.JetBrainsMono
@@ -66,13 +72,23 @@ fun PlaybackDiagnosticsScreen(
     val globalQuality by settings.audioQualityFlow.collectAsState(initial = null)
     val wifiQuality by settings.wifiQualityFlow.collectAsState(initial = null)
     val mobileQuality by settings.mobileQualityFlow.collectAsState(initial = null)
+    val lyricsScrollDebug by settings.lyricsScrollDebugFlow.collectAsState(initial = false)
+    val scope = rememberCoroutineScope()
+    val isMetered = NetworkMonitor.isMetered()
+    val activeQualityTier = remember(isMetered, wifiQuality, mobileQuality, globalQuality) {
+        StreamingQualityPolicy.resolveForNetwork(
+            isMetered = isMetered,
+            wifiSetting = wifiQuality ?: globalQuality,
+            mobileSetting = mobileQuality ?: globalQuality,
+        )
+    }
 
     val downloadStates by playerViewModel.downloadStates.collectAsState()
     val downloadState = remember(song, downloadStates) {
         song?.let { playerViewModel.downloadStateFor(it) }
     }
 
-    val requestedQuality = remember(wifiQuality, mobileQuality) {
+    val requestedQuality = remember(wifiQuality, mobileQuality, globalQuality) {
         // Which ceiling is actually in force depends on the connection, so both
         // are shown rather than a single invented "current" value.
         "Wi-Fi: ${wifiQuality ?: "—"} · Mobile: ${mobileQuality ?: "—"} · Global: ${globalQuality ?: "—"}"
@@ -146,9 +162,21 @@ fun PlaybackDiagnosticsScreen(
                 DiagnosticSection("Source") {
                     DiagnosticRow("Playing source", source)
                     DiagnosticRow("Storage provider", track.storageProvider)
+                    DiagnosticRow(
+                        "Network path",
+                        if (isMetered) "Metered (mobile/hotspot)" else "Unmetered (Wi-Fi)",
+                    )
+                    DiagnosticRow(
+                        "Active quality ceiling",
+                        if (activeQualityTier.maxKbps == Int.MAX_VALUE) {
+                            "${activeQualityTier.label} (uncapped)"
+                        } else {
+                            "${activeQualityTier.label} (<= ${activeQualityTier.maxKbps} kbps)"
+                        },
+                    )
                     DiagnosticRow("Requested quality", requestedQuality)
                     DiagnosticRow("Upgraded stream", if (isUpgraded) "yes — swapped after validation" else "no")
-                    DiagnosticRow("Artwork URL", track.artworkUrl ?: track.coverArtPath ?: "—")
+                    DiagnosticRow("Artwork URL", (track.artworkUrl ?: track.coverArtPath)?.substringBefore('?') ?: "—")
                 }
             }
 
@@ -187,19 +215,87 @@ fun PlaybackDiagnosticsScreen(
             }
 
             item {
+                val lyricsTrace = remember(track.id, lyrics) {
+                    com.gratia.music.lyrics.LyricsDiagnosticManager.lastTraceFor(track.id)
+                }
                 DiagnosticSection("Lyrics") {
-                    DiagnosticRow("Provider", lyrics?.provider ?: "—")
+                    DiagnosticRow("Provider", lyrics?.providerName ?: lyrics?.provider ?: "—")
+                    DiagnosticRow("Source ID", lyrics?.sourceId ?: "—")
                     DiagnosticRow(
                         "Sync type",
                         when {
                             lyrics == null -> "—"
+                            !lyrics!!.timingType.isNullOrBlank() -> lyrics!!.timingType!!
                             lyrics!!.isWordLevel -> "word-synced"
                             lyrics!!.isSynced -> "line-synced"
                             else -> "unsynced"
                         },
                     )
+                    DiagnosticRow("Pipeline version", lyrics?.pipelineVersion?.toString() ?: "—")
                     DiagnosticRow("Offset", "${lyrics?.offsetMs ?: 0L} ms")
                     DiagnosticRow("Active override", if (lyrics?.isActiveOverride == true) "yes" else "no")
+                    if (BuildConfig.DEBUG && lyricsTrace != null && lyricsTrace.attempts.isNotEmpty()) {
+                        DiagnosticRow(
+                            "Provider attempts",
+                            lyricsTrace.attempts.joinToString("\n") { a ->
+                                val status = a.responseStatus ?: "-"
+                                val tag = if (a.usable) "WIN:${a.parsedTimingType}" else a.failureOrRejectionReason ?: "MISS"
+                                "${a.providerId} [$status, ${a.durationMs}ms] -> $tag"
+                            },
+                        )
+                    }
+                    if (BuildConfig.DEBUG) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "Lyrics scroll debug overlay",
+                                fontFamily = Inter,
+                                fontSize = 13.sp,
+                                color = GratiaTheme.colors.textSecondary,
+                            )
+                            Switch(
+                                checked = lyricsScrollDebug,
+                                onCheckedChange = { enabled ->
+                                    scope.launch { settings.setLyricsScrollDebug(enabled) }
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (BuildConfig.DEBUG) {
+                item(key = "cache_and_engine") {
+                    val cacheStats = remember {
+                        com.gratia.music.player.PlaybackAudioCache.getInstance(context)
+                    }
+                    val cachedSongs by cacheStats.observeVerifiedCachedSongs().collectAsState(initial = emptyList())
+                    val cachedBytes = remember(cachedSongs) { cachedSongs.sumOf { it.cachedBytes } }
+                    DiagnosticSection("Audio cache & buffer engine") {
+                        DiagnosticRow(
+                            "Audio cache",
+                            "${cachedSongs.size} tracks · " +
+                                android.text.format.Formatter.formatShortFileSize(context, cachedBytes),
+                        )
+                        DiagnosticRow(
+                            "Back buffer",
+                            "${com.gratia.music.player.transition.PlaybackEnginePolicy.BACK_BUFFER_DURATION_MS / 1000}s retained",
+                        )
+                        DiagnosticRow(
+                            "Playback / rebuffer watermark",
+                            "${com.gratia.music.player.transition.PlaybackEnginePolicy.BUFFER_FOR_PLAYBACK_MS}ms / " +
+                                "${com.gratia.music.player.transition.PlaybackEnginePolicy.BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS}ms",
+                        )
+                        DiagnosticRow(
+                            "Hardware audio offload",
+                            if (com.gratia.music.player.transition.PlaybackEnginePolicy.isHardwareOffloadEnabled()) "enabled" else "disabled",
+                        )
+                    }
                 }
             }
 

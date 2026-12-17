@@ -53,7 +53,7 @@ fun Header(
         // Greeting
         Column(modifier = Modifier.clickable(onClick = onNavigateToProfile)) {
             Text(
-                text = greeting,
+                text = com.gratia.music.utils.TextSanitizer.stripEmojis(greeting),
                 fontSize = 13.sp,
                 color = GratiaTheme.colors.textSecondary,
                 fontWeight = FontWeight.Medium

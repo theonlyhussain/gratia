@@ -35,7 +35,12 @@ fun RecentCard(
     // placeholder even though its artwork URL was in hand. rememberArtworkRequest
     // handles files, http URLs and sizing in one place, so the shelf no
     // longer needs to know which kind of path it is holding.
-    val artRequest = rememberArtworkRequest(song.coverArtPath, sizePx = 480)
+    val artRequest = rememberArtworkRequest(
+        song.coverArtPath,
+        sizePx = MEDIUM_ARTWORK_PX,
+        fallbackUrl = song.artworkUrl,
+        coverSource = song.coverSource,
+    )
 
     Box(
         modifier = Modifier

@@ -29,9 +29,9 @@ class PreloadManager(private val context: Context) {
     private val targetPreloadStatusControl = PlaylistTargetPreloadStatusControl()
     private val resolverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    /** The remote track whose stream was last pre-resolved, so queue updates don't re-request it. */
+    /** The remote track & quality key whose stream was last pre-resolved. */
     @Volatile
-    private var lastPreResolvedVideoId: String? = null
+    private var lastPreResolvedKey: String? = null
     
     // The factory that ExoPlayer MUST use to benefit from preloading
     val mediaSourceFactory: MediaSource.Factory
@@ -104,8 +104,11 @@ class PreloadManager(private val context: Context) {
         val next = queue.getOrNull(currentIndex + 1) ?: return
         if (next.storageProvider == "local" || next.isDownloaded) return
         val videoId = next.providerTrackId ?: next.id.removePrefix("ytm_")
-        if (videoId.isBlank() || videoId == lastPreResolvedVideoId) return
-        lastPreResolvedVideoId = videoId
+        if (videoId.isBlank()) return
+        val isMetered = com.gratia.music.data.network.NetworkMonitor.isMetered()
+        val key = "$videoId@$isMetered"
+        if (key == lastPreResolvedKey) return
+        lastPreResolvedKey = key
         resolverScope.launch {
             try {
                 com.gratia.music.GratiaApp.instance.providerManager.resolvePlayback(next, forceFresh = false)

@@ -91,24 +91,32 @@ class LyricsReadabilityTest {
     }
 
     @Test
-    fun theSungLineAndItsNeighboursAreNeverBlurred() {
-        // These are the rows people read along with, and the word being sung has
-        // to stay the crispest thing on the page.
-        (0..2).forEach { distance ->
-            assertEquals(
-                "the row at distance $distance is blurred",
-                0.dp,
-                LINE_FALLOFF_BLUR[distance.coerceAtMost(LINE_FALLOFF_BLUR.lastIndex)]
+    fun theSungLineIsNeverBlurred() {
+        assertEquals(0.dp, LINE_FALLOFF_BLUR[0])
+        assertEquals(
+            0.dp,
+            lyricBlurRadiusForRow(
+                isActiveLine = true,
+                focusDistance = 0,
+                isBrowsing = false,
+                reduceAnimation = false,
+                blurUnfocused = true,
+                canBlur = true,
             )
-        }
+        )
     }
 
     @Test
-    fun theBlurFallingAwayFromTheSungLineStaysSubtle() {
-        // Enough to sit behind the reading line, never enough to eat a letter of
-        // a row that is still inside the viewport.
-        val faintest = LINE_FALLOFF_BLUR.max()
-        assertTrue("the unfocused blur is too heavy: $faintest", faintest <= 2.dp)
+    fun inactiveLinesHaveNoticeableProgressiveBlur() {
+        assertTrue("distance 1 must have visible blur", LINE_FALLOFF_BLUR[1] >= 3.dp)
+        for (i in 2 until LINE_FALLOFF_BLUR.size) {
+            assertTrue(
+                "blur should soften monotonically with distance at index $i",
+                LINE_FALLOFF_BLUR[i] >= LINE_FALLOFF_BLUR[i - 1],
+            )
+        }
+        val maxBlur = LINE_FALLOFF_BLUR.max()
+        assertTrue("max blur should stay balanced and legible: $maxBlur", maxBlur in 5.dp..8.dp)
     }
 
     @Test

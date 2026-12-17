@@ -27,7 +27,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalContext
-import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
 import com.gratia.music.data.SettingsDataStore
 import com.gratia.music.data.repository.ArtistInfo
 import com.gratia.music.ui.theme.GratiaTheme
@@ -51,8 +51,7 @@ fun ArtistInfoScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     
-    val settingsDataStore = remember { SettingsDataStore(context) }
-    val onlineDataEnabled by settingsDataStore.onlineDataEnabledFlow.collectAsState(initial = true)
+    val onlineDataEnabled by com.gratia.music.GratiaApp.instance.onlineDataEnabledState.collectAsState()
     
     var showEditDialog by remember { mutableStateOf(false) }
     var editBioText by remember { mutableStateOf("") }
@@ -125,19 +124,56 @@ fun ArtistInfoScreen(
                             scaleY = scale
                         }
                 ) {
-                    if (artistInfo?.pictureUrl != null) {
-                        AsyncImage(
-                            model = artistInfo.pictureUrl,
-                            contentDescription = "Artist Image",
+                    val infoRequest = rememberArtworkRequest(
+                        coverArtPath = artistInfo?.pictureUrl,
+                        sizePx = LARGE_ARTWORK_PX,
+                        crossfadeMs = 300,
+                    )
+                    if (infoRequest != null) {
+                        SubcomposeAsyncImage(
+                            model = infoRequest,
+                            contentDescription = "$artistName portrait",
                             contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
+                            loading = {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(GratiaTheme.colors.surfaceHover),
+                                )
+                            },
+                            error = {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(GratiaTheme.colors.surfaceHover),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = artistName.take(1).uppercase(),
+                                        fontFamily = SpaceGrotesk,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 72.sp,
+                                        color = GratiaTheme.colors.textSecondary.copy(alpha = 0.25f),
+                                    )
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize(),
                         )
                     } else {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .background(GratiaTheme.colors.surfaceHover)
-                        )
+                                .background(GratiaTheme.colors.surfaceHover),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = artistName.take(1).uppercase(),
+                                fontFamily = SpaceGrotesk,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 72.sp,
+                                color = GratiaTheme.colors.textSecondary.copy(alpha = 0.25f),
+                            )
+                        }
                     }
                 }
 
@@ -175,16 +211,16 @@ fun ArtistInfoScreen(
                             lineHeight = 44.sp
                         )
                         if (artistInfo?.isVerified == true && onlineDataEnabled) {
-                            Box(contentAlignment = Alignment.Center, modifier = Modifier.size(28.dp)) {
-                                Icon(
-                                    imageVector = VerifiedRosette,
-                                    contentDescription = "Verified Artist",
-                                    tint = GratiaTheme.colors.accent,
-                                    modifier = Modifier.matchParentSize()
-                                )
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .background(GratiaTheme.colors.accent)
+                            ) {
                                 Icon(
                                     imageVector = Icons.Default.Check,
-                                    contentDescription = null,
+                                    contentDescription = "Verified Artist",
                                     tint = Color.White,
                                     modifier = Modifier.size(18.dp)
                                 )
@@ -277,32 +313,14 @@ fun ArtistInfoScreen(
                                     .background(GratiaTheme.colors.surface)
                                     .padding(16.dp)
                             ) {
-                                if (credit.pictureUrl != null) {
-                                    AsyncImage(
-                                        model = credit.pictureUrl,
-                                        contentDescription = credit.name,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .size(56.dp)
-                                            .clip(CircleShape)
-                                            .background(GratiaTheme.colors.surfaceHover)
-                                    )
-                                } else {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(56.dp)
-                                            .clip(CircleShape)
-                                            .background(GratiaTheme.colors.surfaceHover),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = credit.name.firstOrNull()?.toString() ?: "?",
-                                            color = GratiaTheme.colors.textPrimary,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 20.sp
-                                        )
-                                    }
-                                }
+                                CoverArtImage(
+                                    coverArtPath = credit.pictureUrl,
+                                    title = credit.name,
+                                    artist = credit.name,
+                                    size = 56.dp,
+                                    cornerRadius = 28.dp,
+                                    fontSize = 20.sp,
+                                )
                                 
                                 Spacer(modifier = Modifier.width(16.dp))
                                 
@@ -402,7 +420,7 @@ fun ArtistInfoScreen(
                     Text("Cancel", color = GratiaTheme.colors.textSecondary, fontFamily = Inter)
                 }
             },
-            containerColor = GratiaTheme.colors.surface
+            containerColor = com.gratia.music.ui.glass.LiquidGlassOverlayContainerColor(GratiaTheme.colors.surface)
         )
     }
 }

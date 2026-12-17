@@ -78,9 +78,16 @@ object RadioQueue {
         seedVideoId: String?,
         candidates: List<SongEntity>,
         alreadyKnown: Set<String>,
+        seedSong: SongEntity? = null,
+        knownSongs: List<SongEntity> = emptyList(),
     ): List<SongEntity> {
         val out = ArrayList<SongEntity>(candidates.size)
         val seen = HashSet<String>(candidates.size)
+        val existingSignatures = buildSet {
+            seedSong?.let { songIdentityKey(it)?.let(::add) }
+            knownSongs.forEach { songIdentityKey(it)?.let(::add) }
+        }
+        val seenSignatures = HashSet<String>(existingSignatures)
 
         for (candidate in candidates) {
             // AutoPlay's suggestions are remote by definition. A local file has
@@ -96,12 +103,23 @@ object RadioQueue {
             if (candidate.id in alreadyKnown) continue
             if (videoId in alreadyKnown) continue
             if (!seen.add(candidate.id)) continue
+            val signature = songIdentityKey(candidate)
+            if (signature != null && !seenSignatures.add(signature)) continue
 
             out.add(candidate)
             if (out.size >= BATCH_TARGET) break
         }
 
         return out
+    }
+
+    internal fun songIdentityKey(song: SongEntity): String? {
+        val core = com.gratia.music.provider.sources.TrackMatcher.parseTitle(song.title, song.artist).core
+        if (core.isBlank()) return null
+        val artist = com.gratia.music.utils.ArtistParser.getPrimaryArtist(song)
+            .let(com.gratia.music.utils.ArtistParser::normalizeIdentity)
+        if (artist.isBlank()) return null
+        return "$core|$artist"
     }
 
     /**
@@ -146,9 +164,11 @@ object RadioQueue {
     /**
      * Where a fresh batch of suggestions belongs.
      *
-     * After the current track, and after every track the listener explicitly
-     * queued — never in front of either. When suggestions already exist this is
-     * simply the end of them, so successive batches stay one contiguous run.
+     * AutoPlay recommendations must NEVER interrupt the user's chosen collection
+     * (album, artist, playlist, mix) or explicit user-queued tracks. When suggestions
+     * already exist, successive batches stay one contiguous run at the end of the
+     * existing suggestions. When suggestions are first added, they are placed at the
+     * end of the queue after all user-queue and context tracks.
      */
     fun insertionIndex(
         queue: List<SongEntity>,
@@ -159,9 +179,7 @@ object RadioQueue {
         val lastGenerated = queue.indexOfLast { it.id in generatedIds }
         if (lastGenerated >= 0) return lastGenerated + 1
 
-        val afterCurrent = (currentIndex + 1).coerceIn(0, queue.size)
-        val lastExplicit = queue.indexOfLast { it.id in explicitIds }
-        return if (lastExplicit >= afterCurrent) lastExplicit + 1 else afterCurrent
+        return queue.size
     }
 
     /** Whether a queue position is still inside the listener's own tracks. */

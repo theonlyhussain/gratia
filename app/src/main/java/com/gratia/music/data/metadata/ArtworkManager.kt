@@ -8,9 +8,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
-import java.util.UUID
 
 class ArtworkManager(
     private val context: Context,
@@ -18,19 +18,35 @@ class ArtworkManager(
 ) {
     private val TAG = "ArtworkManager"
 
+    private fun cacheDir(): File = File(context.filesDir, "artwork_cache").apply {
+        if (!exists()) mkdirs()
+    }
+
+    private fun deterministicKey(url: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(url.trim().toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
     /**
-     * Retrieves local artwork if cached, otherwise downloads, caches, and returns the local path.
+     * Retrieves local artwork if cached, otherwise downloads, caches persistently under
+     * `filesDir/artwork_cache` with a deterministic key, and returns the local path.
      */
     suspend fun getOrDownloadArtwork(url: String): String? = withContext(Dispatchers.IO) {
         if (url.isBlank()) return@withContext null
 
         val existing = artworkDao.getArtworkByUrl(url)
-        if (existing != null && File(existing.localPath).exists()) {
+        if (existing != null && File(existing.localPath).let { it.isFile && it.length() > 0L }) {
             return@withContext existing.localPath
         }
 
-        // Download
-        val localPath = downloadImage(url) ?: return@withContext null
+        val targetFile = File(cacheDir(), "${deterministicKey(url)}.jpg")
+        if (targetFile.isFile && targetFile.length() > 0L) {
+            val hash = calculateHash(targetFile.absolutePath)
+            artworkDao.insertArtwork(ArtworkEntity(url = url, localPath = targetFile.absolutePath, hash = hash))
+            return@withContext targetFile.absolutePath
+        }
+
+        val localPath = downloadImage(url, targetFile) ?: return@withContext null
         val hash = calculateHash(localPath)
 
         val entity = ArtworkEntity(
@@ -42,26 +58,40 @@ class ArtworkManager(
         return@withContext localPath
     }
 
-    private fun downloadImage(urlString: String): String? {
+    private fun downloadImage(urlString: String, targetFile: File): String? {
+        val tempFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
+        var connection: HttpURLConnection? = null
         try {
             val url = URL(urlString)
-            val connection = url.openConnection()
-            connection.connectTimeout = 5000
-            connection.readTimeout = 5000
-            
-            val inputStream = connection.getInputStream()
-            val fileName = UUID.randomUUID().toString() + ".jpg"
-            val file = File(context.cacheDir, fileName)
-            
-            val outputStream = FileOutputStream(file)
-            inputStream.copyTo(outputStream)
-            outputStream.close()
-            inputStream.close()
-            
-            return file.absolutePath
+            connection = (url.openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5000
+                readTimeout = 5000
+                instanceFollowRedirects = true
+            }
+            if (connection.responseCode !in 200..299) {
+                return null
+            }
+
+            connection.inputStream.use { inputStream ->
+                FileOutputStream(tempFile).use { outputStream ->
+                    inputStream.copyTo(outputStream)
+                }
+            }
+            if (!tempFile.exists() || tempFile.length() <= 0L) {
+                tempFile.delete()
+                return null
+            }
+            if (!tempFile.renameTo(targetFile)) {
+                tempFile.copyTo(targetFile, overwrite = true)
+                tempFile.delete()
+            }
+            return targetFile.absolutePath
         } catch (e: Exception) {
+            runCatching { tempFile.delete() }
             Log.e(TAG, "Failed to download artwork: $urlString", e)
             return null
+        } finally {
+            connection?.disconnect()
         }
     }
 

@@ -8,6 +8,13 @@ import com.gratia.music.audio.EqualizerRepository
 import com.gratia.music.data.db.GratiaDatabase
 import com.gratia.music.player.PlayerManager
 import com.gratia.music.ui.components.ArtworkSizeMapper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 class GratiaApp : Application(), ImageLoaderFactory {
@@ -56,10 +63,85 @@ class GratiaApp : Application(), ImageLoaderFactory {
     @Volatile
     var hasScannedLocalMusicThisProcess: Boolean = false
 
+    @Volatile
+    var hasRunAudioCacheMaintenanceThisProcess: Boolean = false
+
+    @Volatile
+    var hasPreloadedBrowseArtworkThisProcess: Boolean = false
+
+    // App-scoped tab caches so bottom-tab switches paint warm state immediately on frame 1.
+    @Volatile
+    var cachedTopPicksSeeds: List<String>? = null
+
+    @Volatile
+    var cachedTopPicks: List<com.gratia.music.data.model.SongEntity> = emptyList()
+
+    @Volatile
+    var cachedTodayStatsVersion: Long = -1L
+
+    @Volatile
+    var cachedTodayStats: Triple<Long, List<com.gratia.music.data.model.ArtistListenSummary>, com.gratia.music.data.model.SongEntity?>? = null
+
+    @Volatile
+    var cachedSearchKey: String? = null
+
+    @Volatile
+    var cachedSearchResponse: com.gratia.music.provider.RemoteSearchResponse? = null
+
     /** Process-lifetime scope for one-shot application-level work. */
     private val appScope = kotlinx.coroutines.CoroutineScope(
         kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO
     )
+
+    lateinit var onlineDataEnabledState: StateFlow<Boolean>
+        private set
+
+    /**
+     * App-scoped live snapshot of Room songs and their verified offline availability so
+     * switching between Home, Library, and Search paints immediately without re-probing
+     * every local/downloaded URI per tab visit.
+     */
+    lateinit var allSongsState: StateFlow<List<com.gratia.music.data.model.SongEntity>>
+        private set
+
+    lateinit var offlinePlayableIdsState: StateFlow<Set<String>>
+        private set
+
+    lateinit var mostPlayedState: StateFlow<List<com.gratia.music.data.model.SongEntity>>
+        private set
+
+    lateinit var favoritesState: StateFlow<List<com.gratia.music.data.model.SongEntity>>
+        private set
+
+    lateinit var recentlyDownloadedState: StateFlow<List<com.gratia.music.data.model.SongEntity>>
+        private set
+
+    lateinit var recentHistoryState: StateFlow<List<com.gratia.music.data.model.PlaybackHistoryEntity>>
+        private set
+
+    lateinit var userProfileState: StateFlow<com.gratia.music.data.model.UserProfileEntity?>
+        private set
+
+    lateinit var playlistsState: StateFlow<List<com.gratia.music.data.model.PlaylistEntity>>
+        private set
+
+    lateinit var savedArtistsState: StateFlow<List<com.gratia.music.data.model.SavedArtistEntity>>
+        private set
+
+    lateinit var savedAlbumsState: StateFlow<List<com.gratia.music.data.model.SavedAlbumEntity>>
+        private set
+
+    lateinit var cachedLyricsSongCountState: StateFlow<Int>
+        private set
+
+    lateinit var lyricsVersionCountState: StateFlow<Int>
+        private set
+
+    lateinit var verifiedCachedAudioState: StateFlow<List<com.gratia.music.data.model.CachedAudioEntity>>
+        private set
+
+    lateinit var searchHistoryEntriesState: StateFlow<List<com.gratia.music.data.SettingsDataStore.SearchHistoryEntry>>
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -73,6 +155,20 @@ class GratiaApp : Application(), ImageLoaderFactory {
         
         providerManager = com.gratia.music.provider.ProviderManager(this)
         val settingsDataStore = com.gratia.music.data.SettingsDataStore(this)
+        onlineDataEnabledState = settingsDataStore.onlineDataEnabledFlow
+            .stateIn(appScope, SharingStarted.Eagerly, true)
+        allSongsState = database.songDao().getAllSongs()
+            .stateIn(appScope, SharingStarted.WhileSubscribed(30_000L), emptyList())
+        offlinePlayableIdsState = kotlinx.coroutines.flow.flow {
+            allSongsState.collect { songs ->
+                val playableIds = songs
+                    .filter { com.gratia.music.data.local.LocalAudioAvailability.isAudioPlayableOffline(it, this@GratiaApp) }
+                    .mapTo(HashSet()) { it.id }
+                emit(playableIds)
+            }
+        }
+            .flowOn(Dispatchers.IO)
+            .stateIn(appScope, SharingStarted.WhileSubscribed(30_000L), emptySet())
 
         updateManager = com.gratia.music.updater.UpdateManager(this)
         
@@ -82,6 +178,31 @@ class GratiaApp : Application(), ImageLoaderFactory {
         playbackHistoryRepository = com.gratia.music.data.repository.PlaybackHistoryRepository(
             database.playbackHistoryDao()
         )
+        mostPlayedState = database.songDao().getMostPlayed(50)
+            .stateIn(appScope, SharingStarted.WhileSubscribed(60_000L), emptyList())
+        favoritesState = database.songDao().getFavorites()
+            .stateIn(appScope, SharingStarted.WhileSubscribed(60_000L), emptyList())
+        recentlyDownloadedState = database.songDao().getRecentlyDownloaded(10)
+            .stateIn(appScope, SharingStarted.WhileSubscribed(60_000L), emptyList())
+        recentHistoryState = playbackHistoryRepository.recent(20)
+            .stateIn(appScope, SharingStarted.WhileSubscribed(60_000L), emptyList())
+        userProfileState = database.userProfileDao().getProfile()
+            .stateIn(appScope, SharingStarted.WhileSubscribed(60_000L), null)
+        playlistsState = database.playlistDao().getAllPlaylists()
+            .stateIn(appScope, SharingStarted.WhileSubscribed(60_000L), emptyList())
+        savedArtistsState = database.savedArtistDao().getAllSavedArtists()
+            .stateIn(appScope, SharingStarted.WhileSubscribed(60_000L), emptyList())
+        savedAlbumsState = database.savedAlbumDao().getAllSavedAlbums()
+            .stateIn(appScope, SharingStarted.WhileSubscribed(60_000L), emptyList())
+        cachedLyricsSongCountState = database.lyricsDao().getCachedLyricsSongCount()
+            .stateIn(appScope, SharingStarted.WhileSubscribed(60_000L), 0)
+        lyricsVersionCountState = database.lyricsDao().getLyricsVersionCount()
+            .stateIn(appScope, SharingStarted.WhileSubscribed(60_000L), 0)
+        verifiedCachedAudioState = com.gratia.music.player.PlaybackAudioCache.getInstance(this)
+            .observeVerifiedCachedSongs()
+            .stateIn(appScope, SharingStarted.WhileSubscribed(60_000L), emptyList())
+        searchHistoryEntriesState = settingsDataStore.searchHistoryEntriesFlow
+            .stateIn(appScope, SharingStarted.WhileSubscribed(60_000L), emptyList())
         
         playerManager = PlayerManager(this)
         
@@ -112,6 +233,7 @@ class GratiaApp : Application(), ImageLoaderFactory {
         // never resurrect a feature that no longer exists.
         appScope.launch {
             settingsDataStore.clearObsoleteUpdatePreferences()
+            downloadManager.reconcileDownloads()
         }
     }
 
@@ -124,13 +246,13 @@ class GratiaApp : Application(), ImageLoaderFactory {
      * thumbnail.
      */
     override fun newImageLoader(): ImageLoader =
-        ImageLoader.Builder(this)
-            .components { add(ArtworkSizeMapper(), String::class.java) }
-            .build()
+        com.gratia.music.artwork.GratiaImageLoader.build(this)
 
     companion object {
         lateinit var instance: GratiaApp
             private set
+
+        fun instanceOrNull(): GratiaApp? = if (::instance.isInitialized) instance else null
     }
 }
 

@@ -22,9 +22,19 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.gratia.music.player.AudioRoute
 import com.gratia.music.player.MediaOutputManager
 import com.gratia.music.ui.LocalPlayerViewModel
+import com.gratia.music.ui.glass.GlassPreset
+import com.gratia.music.ui.glass.LocalLiquidGlassState
+import com.gratia.music.ui.glass.liquidGlassChrome
 import com.gratia.music.ui.theme.Inter
 
 @Composable
@@ -59,15 +69,30 @@ fun MediaOutputButton(modifier: Modifier = Modifier) {
         }
     }
 
-    DisposableEffect(mediaOutputManager) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(mediaOutputManager, lifecycle) {
         mediaOutputManager.startTracking()
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                mediaOutputManager.refreshNow()
+            }
+        }
+        lifecycle.addObserver(observer)
         onDispose {
+            lifecycle.removeObserver(observer)
             mediaOutputManager.stopTracking()
         }
     }
 
     val activeRoute by mediaOutputManager.activeRoute.collectAsState()
     val availableRoutes by mediaOutputManager.availableRoutes.collectAsState()
+    val bluetoothPermissionMissing by mediaOutputManager.bluetoothPermissionMissing.collectAsState()
+
+    val btPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) mediaOutputManager.refreshNow()
+    }
 
     var showBottomSheet by remember { mutableStateOf(false) }
 
@@ -80,10 +105,21 @@ fun MediaOutputButton(modifier: Modifier = Modifier) {
         AudioRoute.RouteType.UNKNOWN -> Icons.Default.Speaker
     }
 
-    Row(
-        modifier = modifier
+    val glassState = LocalLiquidGlassState.current
+    val containerModifier = if (glassState.isActive) {
+        modifier.liquidGlassChrome(
+            shape = RoundedCornerShape(32.dp),
+            preset = GlassPreset.PLAYER_CONTROL,
+            tintColor = Color.White.copy(alpha = 0.12f),
+        )
+    } else {
+        modifier
             .clip(RoundedCornerShape(32.dp))
             .background(Color.White.copy(alpha = 0.15f))
+    }
+
+    Row(
+        modifier = containerModifier
             .clickable {
                 showBottomSheet = true
             }
@@ -124,6 +160,15 @@ fun MediaOutputButton(modifier: Modifier = Modifier) {
             onDismiss = { showBottomSheet = false },
             pipelineSummary = sourceLabel,
             upgraded = isUpgraded,
+            showBluetoothPermissionPrompt = bluetoothPermissionMissing,
+            onRequestBluetoothPermission = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    btPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                }
+            },
+            onOpenSystemSwitcher = {
+                mediaOutputManager.openSystemOutputSwitcher()
+            },
         )
     }
 }

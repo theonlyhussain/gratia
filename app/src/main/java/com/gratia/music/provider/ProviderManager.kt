@@ -27,6 +27,8 @@ class ProviderManager(
          * eventually picks up fresh artwork, not that Explore chases it.
          */
         private const val ARTWORK_TTL_MS = 7L * 24 * 60 * 60 * 1000
+        private const val EXPLORE_TAXONOMY_TTL_MS = 12L * 60 * 60 * 1000L
+        private const val CATEGORY_ARTWORK_RETRY_COOLDOWN_MS = 10L * 60 * 1000L
     }
 
     val youtubeMusicProvider = YouTubeMusicProvider()
@@ -70,31 +72,38 @@ class ProviderManager(
             return null
         }
 
+        val settings = com.gratia.music.data.SettingsDataStore(context)
+        val isMetered = com.gratia.music.data.network.NetworkMonitor.isMetered()
+        val qualityTier = com.gratia.music.player.StreamingQualityPolicy.resolveForNetwork(
+            isMetered = isMetered,
+            wifiSetting = settings.wifiQualityFlow.first(),
+            mobileSetting = settings.mobileQualityFlow.first(),
+        )
+        val cacheKey = "$videoId@${qualityTier.maxKbps}"
+
         val now = System.currentTimeMillis()
         if (forceFresh) {
-            Log.d(TAG, "STREAM_REFRESH reason=$reason videoId=$videoId")
+            Log.d(TAG, "STREAM_REFRESH reason=$reason videoId=$videoId tier=${qualityTier.key}")
             if (reason == "403") {
                 com.gratia.music.provider.ytmusic.innertube.StreamResolver.forget(videoId)
             }
-            streamCache.remove(videoId)
+            streamCache.keys.removeAll { it == videoId || it.startsWith("$videoId@") }
         } else {
-            val cached = streamCache[videoId]
+            val cached = streamCache[cacheKey]
             if (cached != null) {
-                // Check if expiresAtMs is known and still valid (with 5-minute safety margin)
                 val expiresAt = cached.source.expiresAtMs
                 val isExpired = if (expiresAt != null) {
                     now >= (expiresAt - 5 * 60 * 1000)
                 } else {
-                    // Default fallback: cache for max 4 hours
                     (now - cached.resolvedAtMs) > (4 * 3600 * 1000)
                 }
 
                 if (!isExpired) {
-                    Log.d(TAG, "Using cached streaming URL for $videoId")
+                    Log.d(TAG, "Using cached streaming URL for $cacheKey")
                     return cached.source
                 } else {
-                    Log.d(TAG, "Cached streaming URL expired for $videoId, re-resolving...")
-                    streamCache.remove(videoId)
+                    Log.d(TAG, "Cached streaming URL expired for $cacheKey, re-resolving...")
+                    streamCache.remove(cacheKey)
                 }
             }
         }
@@ -104,15 +113,19 @@ class ProviderManager(
             return null
         }
 
-        val freshSource = provider.resolvePlayback(videoId)
+        Log.d(
+            TAG,
+            "STREAM_RESOLVE_POLICY videoId=$videoId metered=$isMetered tier=${qualityTier.key} maxKbps=${qualityTier.maxKbps}",
+        )
+        val freshSource = provider.resolvePlayback(videoId, maxKbps = qualityTier.maxKbps)
         if (freshSource != null) {
-            streamCache[videoId] = CachedSource(freshSource, now)
+            streamCache[cacheKey] = CachedSource(freshSource, now)
         }
         return freshSource
     }
 
     fun invalidateStreamCache(videoId: String) {
-        streamCache.remove(videoId)
+        streamCache.keys.removeAll { it == videoId || it.startsWith("$videoId@") }
     }
 
     // ---- Home catalog cache --------------------------------------------------
@@ -133,14 +146,30 @@ class ProviderManager(
     /** The last good Home feed, if any — for painting before a refresh lands. */
     fun cachedHome(): List<RemoteHomeSection>? = homeCache?.sections
 
+    private suspend fun isRemoteNetworkAllowed(): Boolean {
+        val onlineDataEnabled = com.gratia.music.data.SettingsDataStore(context).onlineDataEnabledFlow.first()
+        return com.gratia.music.data.local.LocalAudioAvailability.isRemoteNetworkAllowed(
+            isOnline = com.gratia.music.data.network.NetworkMonitor.isOnline.value,
+            onlineDataEnabled = onlineDataEnabled,
+        )
+    }
+
+    /** Clears held Home cache (e.g. when entering strict offline mode). */
+    fun clearHomeCache() {
+        homeCache = null
+    }
+
     /**
      * Home shelves: from memory when fresh enough, otherwise from the network.
      *
-     * A refresh that fails on its way to an empty answer deliberately does not
-     * clear [homeCache] — a flaky endpoint is not a reason to blank a screen
-     * that was working. Only a non-empty fresh page replaces the cached one.
+     * Respects both connectivity and the user's `onlineDataEnabled` setting:
+     * when effectively offline, never makes requests and never serves stale remote shelves.
      */
     suspend fun getHomeCached(limit: Int = 8, forceRefresh: Boolean = false): List<RemoteHomeSection> {
+        if (!isRemoteNetworkAllowed()) {
+            Log.d(TAG, "HOME_OFFLINE_BLOCKED")
+            return emptyList()
+        }
         val cached = homeCache
         if (!forceRefresh && cached != null && isFresh(cached.at)) {
             Log.d(TAG, "HOME_CACHE_HIT shelves=${cached.sections.size}")
@@ -148,6 +177,9 @@ class ProviderManager(
         }
 
         return homeLock.withLock {
+            if (!isRemoteNetworkAllowed()) {
+                return@withLock emptyList()
+            }
             val current = homeCache
             if (!forceRefresh && current != null && isFresh(current.at)) {
                 Log.d(TAG, "HOME_CACHE_HIT shelves=${current.sections.size}")
@@ -166,7 +198,7 @@ class ProviderManager(
                 homeCache = CachedHome(fresh, System.currentTimeMillis())
                 fresh
             } else {
-                // Stale beats blank: keep serving the last good page.
+                // Stale beats blank only while online: keep serving the last good page.
                 current?.sections ?: emptyList()
             }
         }
@@ -183,26 +215,45 @@ class ProviderManager(
     private var categoriesCache: CachedCategories? = null
 
     private val categoriesLock = Mutex()
+    private val taxonomyDiskLoaded = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** The last good Explore taxonomy, if any — for painting before a refresh lands. */
     fun cachedBrowseCategories(): List<BrowseCategory>? = categoriesCache?.items
 
+    suspend fun primeBrowseCategoriesFromDisk(): List<BrowseCategory>? {
+        categoriesCache?.items?.let { return it }
+        if (!taxonomyDiskLoaded.compareAndSet(false, true)) return categoriesCache?.items
+        val cachedDisk = runCatching {
+            com.gratia.music.data.SettingsDataStore(context).exploreTaxonomyFlow.first()
+        }.getOrNull()
+        if (cachedDisk != null && cachedDisk.categories.isNotEmpty()) {
+            categoriesCache = CachedCategories(cachedDisk.categories, cachedDisk.fetchedAtMs)
+        }
+        return categoriesCache?.items
+    }
+
     /**
-     * Explore categories: from memory when fresh, otherwise from the network.
-     * The taxonomy changes slowly, and the same stale-beats-blank rule as
-     * [getHomeCached] applies — a failed refresh must not empty a screen that
-     * was working.
+     * Explore categories: from memory or persisted disk taxonomy when fresh,
+     * otherwise from the network. Never drops a working cached list if a refresh fails.
      */
     suspend fun getBrowseCategoriesCached(forceRefresh: Boolean = false): List<BrowseCategory> {
+        if (!isRemoteNetworkAllowed()) {
+            return emptyList()
+        }
+        if (categoriesCache == null) {
+            primeBrowseCategoriesFromDisk()
+        }
+        val now = System.currentTimeMillis()
         val cached = categoriesCache
-        if (!forceRefresh && cached != null && isFresh(cached.at)) {
+        if (!forceRefresh && cached != null && (now - cached.at < EXPLORE_TAXONOMY_TTL_MS)) {
             Log.d(TAG, "EXPLORE_CACHE_HIT categories=${cached.items.size}")
             return cached.items
         }
 
         return categoriesLock.withLock {
             val current = categoriesCache
-            if (!forceRefresh && current != null && isFresh(current.at)) {
+            val lockNow = System.currentTimeMillis()
+            if (!forceRefresh && current != null && (lockNow - current.at < EXPLORE_TAXONOMY_TTL_MS)) {
                 Log.d(TAG, "EXPLORE_CACHE_HIT categories=${current.items.size}")
                 return@withLock current.items
             }
@@ -216,10 +267,11 @@ class ProviderManager(
             }
 
             if (fresh.isNotEmpty()) {
-                categoriesCache = CachedCategories(fresh, System.currentTimeMillis())
-                // The taxonomy just changed: anything resolved for a category
-                // that is no longer offered is dropped rather than kept warm
-                // for a screen that can never ask for it.
+                val updatedAt = System.currentTimeMillis()
+                categoriesCache = CachedCategories(fresh, updatedAt)
+                runCatching {
+                    com.gratia.music.data.SettingsDataStore(context).saveExploreTaxonomy(fresh, updatedAt)
+                }
                 pruneCategoryArtwork(fresh.map { it.id }.toSet())
                 fresh
             } else {
@@ -245,6 +297,7 @@ class ProviderManager(
      */
     private val categoryArtwork = ConcurrentHashMap<String, String>()
     private val categoryArtworkFetchedAt = ConcurrentHashMap<String, Long>()
+    private val categoryArtworkFailedUntil = ConcurrentHashMap<String, Long>()
     private val artworkLock = Mutex()
     private val artworkDiskLoaded = java.util.concurrent.atomic.AtomicBoolean(false)
 
@@ -297,6 +350,9 @@ class ProviderManager(
      * endpoint is unhappy about.
      */
     suspend fun getCategoryArtwork(category: BrowseCategory, forceRefresh: Boolean = false): String? {
+        if (!isRemoteNetworkAllowed()) {
+            return null
+        }
         category.thumbnailUrl?.takeIf { it.isNotBlank() }?.let {
             Log.d(TAG, "CATEGORY_ARTWORK_CACHE_HIT source=category id=${category.id}")
             return it
@@ -313,6 +369,11 @@ class ProviderManager(
             return known
         }
 
+        val failedCooldown = categoryArtworkFailedUntil[category.id] ?: 0L
+        if (!forceRefresh && System.currentTimeMillis() < failedCooldown) {
+            return null
+        }
+
         return artworkLock.withLock {
             val recheck = categoryArtwork[category.id]
             val recheckAt = categoryArtworkFetchedAt[category.id] ?: 0L
@@ -321,6 +382,11 @@ class ProviderManager(
             ) {
                 Log.d(TAG, "CATEGORY_ARTWORK_CACHE_HIT source=store id=${category.id}")
                 return@withLock recheck
+            }
+
+            val recheckCooldown = categoryArtworkFailedUntil[category.id] ?: 0L
+            if (!forceRefresh && System.currentTimeMillis() < recheckCooldown) {
+                return@withLock null
             }
 
             Log.d(TAG, "CATEGORY_ARTWORK_LOAD id=${category.id}")
@@ -343,26 +409,32 @@ class ProviderManager(
             }
 
             if (art != null) {
+                val normalizedArt = com.gratia.music.artwork.ArtworkUrlTransformer.transformForBucket(
+                    art,
+                    com.gratia.music.artwork.ArtworkQuality.MEDIUM.maxPx,
+                ) ?: art
                 val now = System.currentTimeMillis()
-                categoryArtwork[category.id] = art
+                categoryArtworkFailedUntil.remove(category.id)
+                categoryArtwork[category.id] = normalizedArt
                 categoryArtworkFetchedAt[category.id] = now
                 runCatching {
                     com.gratia.music.data.SettingsDataStore(context).putCategoryArtwork(
                         mapOf(
                             category.id to com.gratia.music.data.SettingsDataStore.CachedCategoryArtwork(
-                                url = art,
+                                url = normalizedArt,
                                 fetchedAtMs = now,
                             )
                         )
                     )
                 }
+                normalizedArt
             } else {
-                // Remember the miss for the session only. A category with no
-                // resolvable cover should not be re-asked on every scroll, but
-                // a temporary failure should not be remembered for a week.
+                // Back off temporary/empty category lookups for 10 min so revisiting Explore
+                // does not hammer failing categories on every navigation.
                 categoryArtworkFetchedAt[category.id] = 0L
+                categoryArtworkFailedUntil[category.id] = System.currentTimeMillis() + CATEGORY_ARTWORK_RETRY_COOLDOWN_MS
+                null
             }
-            art
         }
     }
 

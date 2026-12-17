@@ -2,6 +2,7 @@ package com.gratia.music.provider
 
 import com.gratia.music.data.model.SongEntity
 import com.gratia.music.provider.ytmusic.model.durationMillis
+import com.gratia.music.utils.ArtistParser
 
 object RemoteTrackMapper {
     /**
@@ -14,7 +15,7 @@ object RemoteTrackMapper {
             id = "ytm_$videoId",
             title = remote.title,
             artist = remote.artistDisplay,
-            album = remote.album?.name,
+            album = remote.album?.name?.takeIf { it.isNotBlank() },
             // A row's duration is a display string ("3:45") — anything that has
             // to *reason* about the length (LRCLIB exact lyric lookup keyed on
             // duration) needs it as a quantity, so convert here rather than
@@ -22,9 +23,11 @@ object RemoteTrackMapper {
             durationMs = remote.durationMs ?: remote.durationText.durationMillis(),
             storageProvider = MusicProviderType.YOUTUBE_MUSIC.id,
             providerTrackId = videoId,
-            providerArtistId = remote.artists.firstOrNull()?.id,
-            providerAlbumId = remote.album?.id,
+            providerArtistId = remote.artists.firstOrNull()?.id?.takeIf { it.isNotBlank() },
+            providerAlbumId = remote.album?.id?.takeIf { it.isNotBlank() },
             artworkUrl = remote.artworkUrl,
+            artistNamesJson = ArtistParser.encodeStructuredArtists(remote.artists.map { it.name }),
+            providerArtistIdsJson = ArtistParser.encodeStructuredIds(remote.artists.map { it.id }),
             coverArtPath = remote.artworkUrl, // Coil loads HTTP artwork URIs natively
             coverSource = "youtube_music",
             explicit = remote.isExplicit,
@@ -37,11 +40,24 @@ object RemoteTrackMapper {
      */
     fun toRemoteTrack(song: SongEntity): RemoteTrack {
         val videoId = song.providerTrackId ?: song.id.removePrefix("ytm_")
+        val structuredNames = ArtistParser.decodeStructuredArtists(song.artistNamesJson)
+        val structuredIds = ArtistParser.decodeStructuredIds(song.providerArtistIdsJson)
+        val remoteArtists = if (structuredNames.isNotEmpty()) {
+            structuredNames.mapIndexed { index, name ->
+                RemoteArtistRef(
+                    id = structuredIds.getOrNull(index)?.takeIf { it.isNotBlank() }
+                        ?: if (index == 0) song.providerArtistId else null,
+                    name = name,
+                )
+            }
+        } else {
+            listOf(RemoteArtistRef(id = song.providerArtistId, name = song.artist))
+        }
         return RemoteTrack(
             id = videoId,
             provider = MusicProviderType.fromId(song.storageProvider),
             title = song.title,
-            artists = listOf(RemoteArtistRef(id = song.providerArtistId, name = song.artist)),
+            artists = remoteArtists,
             album = if (!song.album.isNullOrBlank()) RemoteAlbumRef(id = song.providerAlbumId, name = song.album) else null,
             durationMs = song.durationMs,
             artworkUrl = song.artworkUrl ?: song.coverArtPath,

@@ -141,14 +141,19 @@ fun rememberArtworkPalette(
 
     LaunchedEffect(imageUrl, artPx) {
         if (imageUrl == null || seed != null) return@LaunchedEffect
+        val bucketPx = com.gratia.music.artwork.ArtworkQuality.snapToBucket(artPx)
+        val bucketKey = com.gratia.music.artwork.ArtworkUrlTransformer.bucketCacheKey(imageUrl, bucketPx)
         val request = ImageRequest.Builder(context)
-            // The size the artwork is *displayed* at, deliberately: the fetch
-            // then shares a memory/disk-cache entry with the header image
-            // drawing the same artwork, instead of pulling its own copy over
-            // the wire — which is the difference between a surface that is
-            // tinted as it opens and one that turns colour a second later.
-            .data(artworkAtSize(imageUrl, artPx))
-            .size(PALETTE_PX) // palette quality holds up here, and it's far faster
+            // Aligned with the hero's bucketed disk-cache entry, while using an isolated
+            // software memory key so palette extraction never replaces full-res hero bitmaps.
+            .data(com.gratia.music.artwork.ArtworkUrlTransformer.transformForBucket(imageUrl, bucketPx))
+            .size(PALETTE_PX)
+            .apply {
+                if (bucketKey != null) {
+                    diskCacheKey(bucketKey)
+                    memoryCacheKey(coil.memory.MemoryCache.Key("$bucketKey#palette"))
+                }
+            }
             .allowHardware(false) // Palette needs pixel access
             .build()
         val result = context.imageLoader.execute(request)

@@ -55,6 +55,7 @@ fun IosBounce(
     isScrolling: () -> Boolean,
     modifier: Modifier = Modifier,
     maxStretch: Dp = MAX_STRETCH,
+    allowTopOverscrollHandoff: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val density = LocalDensity.current
@@ -108,6 +109,10 @@ fun IosBounce(
                 // Anything left over means the list had nowhere to put it: the
                 // finger is past the end and the page starts to give.
                 if (source != NestedScrollSource.UserInput || available.y == 0f) return Offset.Zero
+                // Let parent containers (like ExpandedPlayer collapse) take over downward drag at top boundary.
+                if (allowTopOverscrollHandoff && available.y > 0f && stretch.value <= 0f) {
+                    return Offset.Zero
+                }
                 val held = stretch.value
                 val room = 1f - (abs(held) / limitPx).coerceIn(0f, 1f)
                 val pulled = held + available.y * RUBBER_BAND * room
@@ -137,11 +142,13 @@ fun IosBounce(
     state: LazyListState,
     modifier: Modifier = Modifier,
     maxStretch: Dp = MAX_STRETCH,
+    allowTopOverscrollHandoff: Boolean = false,
     content: @Composable () -> Unit
 ) = IosBounce(
     isScrolling = { state.isScrollInProgress },
     modifier = modifier,
     maxStretch = maxStretch,
+    allowTopOverscrollHandoff = allowTopOverscrollHandoff,
     content = content
 )
 

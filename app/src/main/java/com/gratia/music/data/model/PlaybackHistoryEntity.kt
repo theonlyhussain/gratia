@@ -1,6 +1,7 @@
 package com.gratia.music.data.model
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 import java.util.UUID
 
@@ -20,7 +21,10 @@ import java.util.UUID
  * streamed once and never persisted to `songs` still shows its face in the
  * timeline instead of a blank.
  */
-@Entity(tableName = "playback_history")
+@Entity(
+    tableName = "playback_history",
+    indices = [Index(value = ["playedAt"])],
+)
 data class PlaybackHistoryEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
     /** The [SongEntity.id] that played — `ytm_<videoId>` for remote tracks. */

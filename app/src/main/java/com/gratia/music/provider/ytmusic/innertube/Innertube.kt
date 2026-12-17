@@ -74,6 +74,8 @@ object Innertube {
      */
     private const val WEB_REMIX_VERSION = "1.20250101.01.00"
     private const val WEB_REMIX_CLIENT_ID = "67"
+    private const val ANDROID_MUSIC_CLIENT_ID = "21"
+    private const val ANDROID_MUSIC_VERSION = "7.21.50"
 
     private const val TAG = "Gratia"
 
@@ -405,6 +407,32 @@ object Innertube {
         put("videoId", videoId)
         put("playlistId", "RDAMVM$videoId")
         put("isAudioOnly", true)
+    }
+
+    /**
+     * Fetches a browse payload as anonymous `ANDROID_MUSIC`, which is the client
+     * YouTube serves `timedLyricsModel` / `timedLyricsData` to on lyrics tabs.
+     * Deliberately anonymous (no web session cookies alongside an Android client).
+     */
+    suspend fun browseMobile(browseId: String, params: String? = null): JsonObject =
+        postMusicAnonymous(
+            endpoint = "browse",
+            clientId = ANDROID_MUSIC_CLIENT_ID,
+            clientName = "ANDROID_MUSIC",
+            clientVersion = ANDROID_MUSIC_VERSION,
+        ) {
+            put("browseId", browseId)
+            params?.let { put("params", it) }
+        }
+
+    /**
+     * Retrieves timed caption transcripts for [videoId] via InnerTube `get_transcript`.
+     * Encodes the protobuf `{ 1: videoId }` field expected by InnerTube.
+     */
+    suspend fun transcript(videoId: String): JsonObject = postMusic("get_transcript") {
+        val rawBytes = videoId.toByteArray(Charsets.UTF_8)
+        val proto = byteArrayOf(10, rawBytes.size.toByte()) + rawBytes
+        put("params", java.util.Base64.getEncoder().encodeToString(proto))
     }
 
     suspend fun search(query: String, params: String? = null): JsonObject =
@@ -977,6 +1005,45 @@ object Innertube {
                 ?.get("visitorData")?.jsonPrimitive?.content
         }
         return response
+    }
+
+    private suspend fun postMusicAnonymous(
+        endpoint: String,
+        clientId: String = WEB_REMIX_CLIENT_ID,
+        clientName: String = "WEB_REMIX",
+        clientVersion: String = webRemixVersion,
+        bodyExtras: JsonObjectBuilder.() -> Unit,
+    ): JsonObject {
+        return withRetry {
+            client.post("$MUSIC_BASE/$endpoint") {
+                contentType(ContentType.Application.Json)
+                parameter("prettyPrint", "false")
+                header("X-Origin", MUSIC_ORIGIN)
+                header("Origin", MUSIC_ORIGIN)
+                header("Referer", "$MUSIC_ORIGIN/")
+                header("X-YouTube-Client-Name", clientId)
+                header("X-YouTube-Client-Version", clientVersion)
+                visitorData?.let { header("X-Goog-Visitor-Id", it) }
+                setBody(
+                    buildJsonObject {
+                        putJsonObject("context") {
+                            putJsonObject("client") {
+                                put("clientName", clientName)
+                                put("clientVersion", clientVersion)
+                                put("hl", "en")
+                                put("gl", "US")
+                                visitorData?.let { put("visitorData", it) }
+                            }
+                            putJsonObject("user") {
+                                put("lockedSafetyMode", false)
+                            }
+                            putJsonObject("request") { put("useSsl", true) }
+                        }
+                        bodyExtras()
+                    },
+                )
+            }.body<JsonObject>()
+        }
     }
 
     /**

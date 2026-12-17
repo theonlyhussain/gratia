@@ -30,7 +30,7 @@ fun ConfirmationDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = GratiaTheme.colors.surface,
+        containerColor = com.gratia.music.ui.glass.LiquidGlassOverlayContainerColor(GratiaTheme.colors.surface),
         titleContentColor = GratiaTheme.colors.textPrimary,
         textContentColor = GratiaTheme.colors.textSecondary,
         shape = RoundedCornerShape(24.dp),

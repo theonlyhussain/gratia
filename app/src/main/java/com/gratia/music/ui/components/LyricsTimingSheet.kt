@@ -71,7 +71,7 @@ fun LyricsTimingSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = GratiaTheme.colors.surface,
+        containerColor = com.gratia.music.ui.glass.LiquidGlassOverlayContainerColor(GratiaTheme.colors.surface),
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         dragHandle = {
             Box(

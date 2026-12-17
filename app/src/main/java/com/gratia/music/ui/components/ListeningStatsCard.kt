@@ -1,5 +1,6 @@
 package com.gratia.music.ui.components
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -17,18 +18,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
-import coil.request.ImageRequest
 import androidx.compose.ui.platform.LocalContext
 import com.gratia.music.data.model.ArtistListenSummary
 import com.gratia.music.data.model.SongEntity
+import com.gratia.music.ui.player.drawCropImage
+import com.gratia.music.ui.player.rememberBlurredArtworkBitmap
 import com.gratia.music.ui.theme.GratiaTheme
 import com.gratia.music.ui.theme.Inter
 import com.gratia.music.ui.theme.SpaceGrotesk
@@ -69,7 +67,13 @@ fun ListeningStatsCard(
     // literal background (spec 101). Coil's pipeline extracts the dominant
     // colours off the main thread and the gradient is built from those; the
     // card's story is the abstract colour of what was listened to most.
-    val artRequest = rememberArtworkRequest(topSong?.artworkUrl ?: topSong?.coverArtPath, 128, crossfadeMs = 400)
+    val artRequest = rememberArtworkRequest(
+        topSong?.coverArtPath ?: topSong?.artworkUrl,
+        ROW_ARTWORK_PX,
+        crossfadeMs = 400,
+        fallbackUrl = topSong?.artworkUrl,
+        coverSource = topSong?.coverSource,
+    )
 
     // Foreground readability (stats spec 13): with artwork behind it the card
     // keeps its white-on-scrim treatment, but the scrim is theme-aware — light
@@ -92,16 +96,13 @@ fun ListeningStatsCard(
         // Palette layer: the #1 artwork, softened into a colour field — the
         // cover itself stays recognizable only as colour, never as a picture
         // pretending to be a background.
+        val blurredArtwork = rememberBlurredArtworkBitmap(artRequest, blurRadiusPx = 5)
         if (artRequest != null) {
-            AsyncImage(
-                model = artRequest,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer { alpha = 0.45f }
-                    .blur(24.dp)
-            )
+            if (blurredArtwork != null) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    drawCropImage(blurredArtwork, alpha = 0.45f)
+                }
+            }
             // Scrim keeps text legible over any artwork.
             Box(
                 modifier = Modifier

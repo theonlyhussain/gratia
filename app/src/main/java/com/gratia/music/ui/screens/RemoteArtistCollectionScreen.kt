@@ -53,6 +53,7 @@ import com.gratia.music.provider.RemoteAlbumSummary
 import com.gratia.music.provider.RemoteTrackMapper
 import com.gratia.music.ui.LocalBottomPadding
 import com.gratia.music.ui.components.ROW_ARTWORK_PX
+import com.gratia.music.ui.components.CollectionTrackRow
 import com.gratia.music.ui.components.SongRow
 import com.gratia.music.ui.components.rememberArtworkRequest
 import com.gratia.music.ui.theme.GratiaTheme
@@ -226,13 +227,12 @@ fun RemoteArtistCollectionScreen(
                     )
                 },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back",
-                            tint = GratiaTheme.colors.textPrimary,
-                        )
-                    }
+                    com.gratia.music.ui.components.CollectionHeaderButton(
+                        icon = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back",
+                        onClick = onBack,
+                        modifier = Modifier.padding(start = 8.dp),
+                    )
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
             )
@@ -271,7 +271,10 @@ fun RemoteArtistCollectionScreen(
                     ) {
                         if (kind == ArtistCollectionKind.TOP_SONGS) {
                             itemsIndexed(songEntities, key = { _, s -> s.id }) { index, song ->
-                                SongRow(
+                                // Every row on this list is a remote stream, so
+                                // it is text-only — there is no per-track sleeve
+                                // to draw and no dead overflow control.
+                                CollectionTrackRow(
                                     song = song,
                                     index = index,
                                     isActive = currentSong?.id == song.id,
@@ -279,8 +282,7 @@ fun RemoteArtistCollectionScreen(
                                     onClick = {
                                         playerViewModel.playSong(song, songEntities, PlaybackOrigin.ARTIST)
                                     },
-                                    onMoreClick = { },
-                                    modifier = Modifier.padding(horizontal = 8.dp),
+                                    modifier = Modifier.padding(horizontal = GratiaTheme.spacing.small),
                                 )
                             }
                         } else {

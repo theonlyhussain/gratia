@@ -11,7 +11,8 @@ package com.gratia.music.data.model
 data class ArtistListenSummary(
     val artist: String,
     val totalSeconds: Long,
-    val artworkUrl: String? = null
+    val artworkUrl: String? = null,
+    val plays: Long = 0L,
 )
 
 /**
@@ -25,5 +26,6 @@ data class TrackListenSummary(
     val title: String,
     val artist: String,
     val totalSeconds: Long,
-    val artworkUrl: String? = null
+    val artworkUrl: String? = null,
+    val plays: Long = 0L,
 )

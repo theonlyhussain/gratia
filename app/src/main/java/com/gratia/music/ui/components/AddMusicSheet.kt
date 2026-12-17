@@ -154,7 +154,7 @@ fun AddMusicSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = GratiaTheme.colors.background,
+        containerColor = com.gratia.music.ui.glass.LiquidGlassOverlayContainerColor(GratiaTheme.colors.background),
         dragHandle = { BottomSheetDefaults.DragHandle(color = GratiaTheme.colors.glassBorder) },
         modifier = Modifier.fillMaxHeight()
     ) {

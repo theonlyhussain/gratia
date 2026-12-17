@@ -93,11 +93,15 @@ class GratiaMusicWidget : GlanceAppWidget() {
         LaunchedEffect(coverPath) {
             if (!coverPath.isNullOrEmpty()) {
                 bitmap = withContext(Dispatchers.IO) {
-                    try {
-                        BitmapFactory.decodeFile(coverPath)
-                    } catch (e: Exception) {
-                        null
-                    }
+                    runCatching {
+                        com.gratia.music.artwork.ArtworkBitmapFetcher.loadBitmap(
+                            context = context,
+                            source = coverPath,
+                            maxSizePx = com.gratia.music.artwork.ArtworkQuality.MEDIUM.maxPx,
+                            allowHardware = false,
+                            timeoutMs = 3_000L,
+                        )
+                    }.getOrNull()
                 }
             } else {
                 bitmap = null

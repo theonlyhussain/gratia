@@ -1,55 +1,38 @@
 package com.gratia.music.download
 
 import android.content.Context
+import android.content.pm.ServiceInfo
+import android.os.Build
 import android.util.Log
 import androidx.work.CoroutineWorker
+import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import com.gratia.music.GratiaApp
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.flow.first
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import java.io.File
-import java.io.FileOutputStream
+import com.gratia.music.data.model.SongEntity
 import com.gratia.music.data.repository.LyricsRepository
 import com.gratia.music.data.repository.SongRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 
 /**
- * Downloads one remote recording to app storage.
- *
- * The invariants this worker owns:
- *
- *  - **Temp file first.** Bytes land in `<downloads>/<key>.part` and are
- *    promoted to their final name only when the response has been drained in
- *    full. A killed process, a dropped connection or a failed probe therefore
- *    cannot leave something on disk that looks finished but is not — the
- *    partial is deleted on the way out, and a half-written file can never be
- *    mistaken for a song.
- *
- *  - **Real progress or no progress.** The percentage is derived from the
- *    response's content length when it has one, and reported as null when it
- *    does not. An invented percentage is a lie the downloads row would repeat
- *    every frame.
- *
- *  - **The download path, not the playing stream.** The rendition is resolved
- *    through [com.gratia.music.provider.ProviderManager.resolveForDownload] —
- *    the same explicit download resolution the player's temporary stream URL
- *    must never be trusted for.
- *
- *  - **Identity preserved.** The song row keeps its remote ids, artwork and
- *    source; the download only adds `isDownloaded`, `downloadPath`, format and
- *    file size. A downloaded track stays a remote recording that happens to
- *    have local bytes — never re-registered as local music.
+ * Downloads one remote recording to app storage using [DownloadTransferEngine].
  */
 class DownloadWorker(
     private val context: Context,
-    workerParams: WorkerParameters
+    workerParams: WorkerParameters,
 ) : CoroutineWorker(context, workerParams) {
 
     companion object {
         private const val TAG = "DownloadWorker"
         const val KEY_DOWNLOAD_KEY = "download_key"
+        const val KEY_SONG_ID = "song_id"
+        const val KEY_TITLE = "song_title"
+        const val KEY_ARTIST = "song_artist"
+        private const val MAX_WORK_ATTEMPTS = 3
 
         /**
          * Deletes the stored file for [songId] and clears its download state.
@@ -59,55 +42,105 @@ class DownloadWorker(
             withContext(Dispatchers.IO) {
                 val repo = SongRepository(GratiaApp.instance.database.songDao())
                 val song = repo.getSongById(songId) ?: return@withContext
-                song.downloadPath?.let { path ->
-                    try {
-                        File(path).delete()
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Could not delete ${path}: ${e.message}")
-                    }
-                }
+                DownloadStore.removeStoredAudio(context, song.downloadPath)
                 val artwork = song.coverArtPath
-                if (song.storageProvider != "local" && artwork?.startsWith(context.filesDir.path) == true) {
+                if (song.storageProvider != "local" &&
+                    !com.gratia.music.artwork.LocalArtworkProvider.isProtectedCustomSource(song.coverSource) &&
+                    artwork?.startsWith(context.filesDir.path) == true &&
+                    repo.countSongsUsingCoverArt(artwork, songId) == 0
+                ) {
                     try {
                         File(artwork).delete()
-                    } catch (e: Exception) { /* artwork cleanup is best-effort */ }
+                    } catch (_: Exception) { /* artwork cleanup is best-effort */ }
                 }
                 repo.updateDownloadState(songId, false, null)
             }
         }
     }
 
+    override suspend fun getForegroundInfo(): ForegroundInfo {
+        val key = inputData.getString(KEY_DOWNLOAD_KEY).orEmpty()
+        val title = inputData.getString(KEY_TITLE).orEmpty()
+        val artist = inputData.getString(KEY_ARTIST).orEmpty()
+        val manager = GratiaApp.instance.downloadManager
+        val notification = manager.buildProgressNotification(
+            key = key,
+            title = title,
+            artist = artist,
+            progress = null,
+            preparing = true,
+        )
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(
+                manager.notificationIdFor(key),
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+            )
+        } else {
+            ForegroundInfo(manager.notificationIdFor(key), notification)
+        }
+    }
+
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
-        val key = inputData.getString(KEY_DOWNLOAD_KEY) ?: run {
+        val key = inputData.getString(KEY_DOWNLOAD_KEY)?.takeIf { it.isNotBlank() } ?: run {
             Log.e(TAG, "No download key in input data")
             return@withContext Result.failure()
         }
+        val inputTitle = inputData.getString(KEY_TITLE).orEmpty()
+        val inputArtist = inputData.getString(KEY_ARTIST).orEmpty()
+        val inputSongId = inputData.getString(KEY_SONG_ID)
+
         val holder = GratiaApp.instance.downloadStateHolder
         val notifier = GratiaApp.instance.downloadManager
+        val songRepo = SongRepository(GratiaApp.instance.database.songDao())
+
+        val song: SongEntity = findSong(songRepo, key, inputSongId) ?: run {
+            Log.e(TAG, "No song for download key=$key songId=$inputSongId")
+            holder.setFailed(key, "Track not found")
+            notifier.notifyFailed(key, inputTitle.ifBlank { "Track" }, inputArtist, "Track not found")
+            return@withContext Result.failure()
+        }
+
+        holder.recordMetadata(
+            key = key,
+            songId = song.id,
+            title = song.title,
+            artist = song.artist,
+            artworkUrl = song.artworkUrl ?: song.coverArtPath,
+        )
+
+        // Elevate to foreground best-effort so Android 12+ does not throttle active downloads.
+        runCatching {
+            val fgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ForegroundInfo(
+                    notifier.notificationIdFor(key),
+                    notifier.buildProgressNotification(key, song.title, song.artist, null, preparing = true),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            } else {
+                ForegroundInfo(
+                    notifier.notificationIdFor(key),
+                    notifier.buildProgressNotification(key, song.title, song.artist, null, preparing = true),
+                )
+            }
+            setForeground(fgInfo)
+        }
 
         try {
-            val songRepo = SongRepository(GratiaApp.instance.database.songDao())
-            val song = findSong(songRepo, key) ?: run {
-                Log.e(TAG, "No song for download key $key")
-                holder.setFailed(key, "Track not found")
-                return@withContext Result.failure()
-            }
+            Log.d(TAG, "DOWNLOAD_REQUEST key=$key attempt=$runAttemptCount title='${song.title}'")
 
-            Log.d(TAG, "DOWNLOAD_REQUEST key=$key title='${song.title}' artist='${song.artist}'")
-
-            val existing = song.downloadPath?.let(::File)
-            if (song.isDownloaded && existing != null && existing.exists() && existing.length() > 0) {
+            if (song.isDownloaded && com.gratia.music.data.local.LocalAudioAvailability.isAudioPlayableOffline(song, context)) {
                 Log.d(TAG, "Already downloaded: $key")
                 holder.setDownloaded(key)
                 return@withContext Result.success()
+            } else if (song.isDownloaded) {
+                songRepo.updateDownloadState(song.id, false, null)
             }
 
-            // Resolution and transfer are different states with different
-            // failures; the menu shows "Preparing…" for this one (spec 4/5).
-            holder.setResolving(key)
+            holder.setResolving(key, song.title, song.artist, song.id, song.artworkUrl ?: song.coverArtPath)
 
             val settings = com.gratia.music.data.SettingsDataStore(context)
-            val qualitySetting = settings.audioQualityFlow.first()
+            val qualitySetting = runCatching { settings.audioQualityFlow.first() }.getOrDefault("HIGH")
             val maxKbps = when (qualitySetting.uppercase()) {
                 "LOW" -> 96
                 "HIGH" -> 320
@@ -115,218 +148,314 @@ class DownloadWorker(
             }
             Log.d(TAG, "STREAM_RESOLUTION_STARTED key=$key quality=${qualitySetting.uppercase()} ceiling=${maxKbps}kbps")
 
-            // Explicit download resolution — the playing stream URL is not a
-            // download source; see the class doc.
-            val source = GratiaApp.instance.providerManager.resolveForDownload(song, maxKbps)
-            if (source == null || source.streamUrl.isBlank()) {
-                Log.e(TAG, "STREAM_RESOLUTION_FAILED key=$key reason=resolve_null")
-                holder.setFailed(key, "Couldn't prepare the download")
-                notifier.notifyFailed(key, song.title, song.artist, "Couldn't prepare the download")
-                return@withContext Result.retry()
-            }
-            Log.d(
-                TAG,
-                "STREAM_RESOLUTION_SUCCESS key=$key mime=${source.mimeType} " +
-                    "container=${source.format} bitrate=${source.bitrate ?: "?"}kbps",
-            )
-
-            // Validate the URL names audio before a byte is written (spec 6).
-            // A resolver that answered with a manifest, an HTML page or a JSON
-            // endpoint would otherwise be drained into a file that can never
-            // play.
-            val probe = OkHttpClient().newCall(
-                Request.Builder().url(source.streamUrl).head().build()
-            ).execute().use { head ->
-                if (!head.isSuccessful) {
-                    Log.e(TAG, "STREAM_PROBE_FAILED key=$key http=${head.code}")
-                    null
-                } else {
-                    val mime = head.header("Content-Type")?.substringBefore(';')?.trim()
-                    val length = head.header("Content-Length")?.toLongOrNull()
-                    Log.d(TAG, "STREAM_PROBE key=$key mime=$mime length=$length")
-                    // A media URL serves audio; HTML, XML manifests and JSON
-                    // do not. Unknown MIME types still pass — some CDNs omit
-                    // the header — but a known-wrong one refuses now rather
-                    // than after 4MB of markup is on disk.
-                    if (mime != null && !mime.startsWith("audio/") && !mime.startsWith("video/") && mime != "application/octet-stream") {
-                        Log.e(TAG, "STREAM_PROBE_FAILED key=$key reason=not_media mime=$mime")
-                        null
-                    } else {
-                        length
-                    }
-                }
-            }
-            if (probe == null) {
-                holder.setFailed(key, "The audio source refused the download")
-                notifier.notifyFailed(key, song.title, song.artist, "The audio source refused the download")
-                return@withContext Result.retry()
-            }
-
-            val downloadsDir = File(context.filesDir, "downloads").apply { mkdirs() }
-            val finalFile = File(downloadsDir, "$key.${extFor(source)}")
-            val tempFile = File(downloadsDir, "$key.part")
-            Log.d(TAG, "DOWNLOAD_FILE_CREATED key=$key path=${finalFile.absolutePath}")
-            // A leftover partial from a previous killed run has no claim on
-            // this one; it starts over.
-            tempFile.delete()
-
-            val client = OkHttpClient()
-            val request = Request.Builder().url(source.streamUrl).build()
-
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    Log.e(TAG, "DOWNLOAD_HTTP_ERROR key=$key code=${response.code}")
-                    holder.setFailed(key, "Server returned ${response.code}")
-                    notifier.notifyFailed(key, song.title, song.artist, "Server returned ${response.code}")
-                    return@withContext Result.retry()
-                }
-                val body = response.body
-                    ?: run {
-                        holder.setFailed(key, "Empty response")
-                        return@withContext Result.failure()
-                    }
-
-                val contentLength = body.contentLength()
-                var downloadedBytes = 0L
-                var lastNotifiedPercent = -1
-
-                body.byteStream().use { input ->
-                    FileOutputStream(tempFile).use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        var read: Int
-                        while (input.read(buffer).also { read = it } != -1) {
-                            output.write(buffer, 0, read)
-                            downloadedBytes += read
-                            val progress: Float? = if (contentLength > 0) downloadedBytes.toFloat() / contentLength else null
-                            holder.setDownloading(key, progress)
-                            // One notification update per whole percent, not
-                            // per 64kB chunk — the notification is truthful
-                            // without being a notification flood.
-                            if (progress != null) {
-                                val percent = (progress * 100).toInt()
-                                if (percent != lastNotifiedPercent) {
-                                    lastNotifiedPercent = percent
-                                    notifier.notifyProgress(key, song.title, song.artist, progress)
-                                    Log.d(TAG, "DOWNLOAD_PROGRESS key=$key percent=$percent")
-                                }
-                            }
-                        }
-                        output.flush()
-                    }
-                }
-
-                // Drain completed: promote. Anything short of here deletes the
-                // partial on the way out.
-                if (!tempFile.renameTo(finalFile)) {
-                    // Cross-device or transient FS stubbornness: copy over.
-                    tempFile.copyTo(finalFile, overwrite = true)
-                    tempFile.delete()
-                }
-            }
-
-            // No fake success (spec 8): a connection that died mid-transfer
-            // still "completes" the loop above — the loop just ends early. When
-            // the response declared a length, the file must match it; a short
-            // file is a broken song, not a downloaded one.
-            if (probe > 0 && finalFile.length() != probe) {
-                Log.e(
-                    TAG,
-                    "DOWNLOAD_TRUNCATED key=$key expected=$probe actual=${finalFile.length()}",
+            var activeSource = GratiaApp.instance.providerManager.resolveForDownload(song, maxKbps)
+            if (activeSource == null || activeSource.streamUrl.isBlank()) {
+                Log.e(TAG, "STREAM_RESOLUTION_FAILED key=$key attempt=$runAttemptCount")
+                return@withContext handleRetryOrFail(
+                    key = key,
+                    song = song,
+                    message = "Couldn't prepare download",
+                    holder = holder,
+                    notifier = notifier,
+                    permanent = false,
                 )
-                finalFile.delete()
-                holder.setFailed(key, "The download was interrupted")
-                notifier.notifyFailed(key, song.title, song.artist, "The download was interrupted")
-                return@withContext Result.retry()
-            }
-            if (finalFile.length() == 0L) {
-                Log.e(TAG, "DOWNLOAD_EMPTY key=$key")
-                finalFile.delete()
-                holder.setFailed(key, "The download was empty")
-                notifier.notifyFailed(key, song.title, song.artist, "The download was empty")
-                return@withContext Result.retry()
             }
 
-            val downloadedSong = song.copy(
-                isDownloaded = true,
-                downloadPath = finalFile.absolutePath,
-                fileSizeBytes = finalFile.length(),
-                format = source.format ?: source.mimeType?.substringAfter("audio/")?.substringBefore(';'),
-                bitrate = source.bitrate,
-                updatedAt = System.currentTimeMillis(),
-            )
-            songRepo.insertSong(downloadedSong)
+            val stagingDir = DownloadStore.stagingDir(context)
+            val stagedFinalFile = File(stagingDir, "$key.stage")
+            val engine = DownloadTransferEngine()
 
-            // Keep the artwork for offline use: the library must not lose the
-            // cover the moment the network is gone.
-            if (!song.artworkUrl.isNullOrBlank()) {
-                try {
-                    val artResponse = client.newCall(Request.Builder().url(song.artworkUrl).build()).execute()
-                    artResponse.use { art ->
-                        if (art.isSuccessful) {
-                            val artBody = art.body ?: return@use
-                            val artExt = if (artBody.contentType()?.toString()?.contains("png") == true) "png" else "jpg"
-                            val artFile = File(downloadsDir, "${key}_cover.$artExt")
-                            artBody.byteStream().use { input ->
-                                FileOutputStream(artFile).use { output ->
-                                    input.copyTo(output)
-                                }
-                            }
-                            songRepo.updateCoverArt(song.id, artFile.absolutePath, "downloaded_artwork")
-                        }
+            var lastNotifiedPercent = -1
+            var lastNotifiedAtMs = 0L
+
+            val transferResult = engine.transfer(
+                key = key,
+                initialUrl = activeSource.streamUrl,
+                downloadsDir = stagingDir,
+                finalFile = stagedFinalFile,
+                onProgress = { downloadedBytes, totalBytes, progress ->
+                    holder.setDownloading(
+                        key = key,
+                        progress = progress,
+                        bytesDownloaded = downloadedBytes,
+                        totalBytes = totalBytes,
+                        title = song.title,
+                        artist = song.artist,
+                    )
+                    val now = System.currentTimeMillis()
+                    val percent = progress?.let { (it * 100f).toInt().coerceIn(0, 100) } ?: -1
+                    val shouldNotify = if (progress != null) {
+                        percent != lastNotifiedPercent && (now - lastNotifiedAtMs >= 350L || percent == 100)
+                    } else {
+                        now - lastNotifiedAtMs >= 750L
                     }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Artwork download failed for $key: ${e.message}")
+                    if (shouldNotify) {
+                        lastNotifiedPercent = percent
+                        lastNotifiedAtMs = now
+                        notifier.notifyProgress(
+                            key = key,
+                            title = song.title,
+                            artist = song.artist,
+                            progress = progress,
+                            bytesDownloaded = downloadedBytes,
+                            totalBytes = totalBytes,
+                        )
+                    }
+                },
+                onUrlExpired = {
+                    GratiaApp.instance.providerManager.resolveForDownload(song, maxKbps)?.also { refreshed ->
+                        activeSource = refreshed
+                    }?.streamUrl
+                },
+            )
+
+            when (transferResult) {
+                is DownloadTransferEngine.TransferResult.PermanentFailure -> {
+                    Log.e(TAG, "DOWNLOAD_PERMANENT_FAIL key=$key reason=${transferResult.message}")
+                    return@withContext handleRetryOrFail(
+                        key = key,
+                        song = song,
+                        message = transferResult.message,
+                        holder = holder,
+                        notifier = notifier,
+                        permanent = true,
+                    )
+                }
+                is DownloadTransferEngine.TransferResult.RetryableFailure -> {
+                    Log.w(TAG, "DOWNLOAD_RETRYABLE_FAIL key=$key attempt=$runAttemptCount reason=${transferResult.message}")
+                    return@withContext handleRetryOrFail(
+                        key = key,
+                        song = song,
+                        message = transferResult.message,
+                        holder = holder,
+                        notifier = notifier,
+                        permanent = false,
+                    )
+                }
+                is DownloadTransferEngine.TransferResult.Success -> {
+                    val ext = extFor(activeSource, transferResult.contentType)
+                    val finalMime = mimeFor(ext, activeSource, transferResult.contentType)
+
+                    // Prepare artwork & lyrics before final promotion so the exported file carries
+                    // full embedded metadata, cover art, and lyrics in MediaStore on arrival.
+                    val preparedMeta = prepareMetadataAndCover(
+                        key = key,
+                        song = song,
+                        songRepo = songRepo,
+                    )
+                    MediaTagger.tagAudioFile(
+                        file = transferResult.finalFile,
+                        extension = ext,
+                        metadata = preparedMeta.tagMetadata,
+                    )
+
+                    val finalized = DownloadStore.finalizeDownloadedAudio(
+                        context = context,
+                        song = preparedMeta.updatedSong,
+                        key = key,
+                        stagedFile = transferResult.finalFile,
+                        extension = ext,
+                        mimeType = finalMime,
+                    )
+                    val resolvedFormat = activeSource.format
+                        ?: activeSource.mimeType?.substringAfter("audio/")?.substringBefore(';')
+                        ?: transferResult.contentType?.substringAfter("audio/")?.substringBefore(';')
+                        ?: ext
+                    songRepo.markDownloadComplete(
+                        id = song.id,
+                        downloadPath = finalized.location,
+                        fileSizeBytes = finalized.fileSizeBytes,
+                        format = resolvedFormat,
+                        bitrate = activeSource.bitrate,
+                    )
+
+                    // Mark complete cleanly once file + Room record are both committed.
+                    holder.setDownloaded(key)
+                    notifier.notifyComplete(key, preparedMeta.updatedSong.title, preparedMeta.updatedSong.artist)
+                    Log.d(
+                        TAG,
+                        "DOWNLOAD_COMPLETE key=$key bytes=${finalized.fileSizeBytes} mediaStore=${finalized.exportedToMediaStore} path=${finalized.location}",
+                    )
+                    return@withContext Result.success()
                 }
             }
-
-            // Pre-cache lyrics so offline playback keeps its words.
-            try {
-                LyricsRepository(GratiaApp.instance.database.lyricsDao())
-                    .getLyrics(downloadedSong, forceRefresh = false)
-            } catch (e: Exception) {
-                Log.w(TAG, "Lyrics prefetch failed for $key: ${e.message}")
-            }
-
-            holder.setDownloaded(key)
-            notifier.notifyComplete(key, song.title, song.artist)
-            Log.d(TAG, "DOWNLOAD_COMPLETE key=$key path=${finalFile.absolutePath}")
-            Result.success()
-        } catch (e: kotlinx.coroutines.CancellationException) {
+        } catch (e: CancellationException) {
+            Log.d(TAG, "DOWNLOAD_CANCELLED key=$key")
+            holder.clear(key)
+            notifier.dismissNotification(key)
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "DOWNLOAD_FAIL key=$key", e)
-            holder.setFailed(key, e.message ?: "Download failed")
-            // The old call passed the KEY as the notification title — a failure
-            // notification reading "dQw4w9WgXcQ — Download failed". The song
-            // row is in scope here; use its name.
-            val songTitle = runCatching {
-                SongRepository(GratiaApp.instance.database.songDao())
-                    .getSongById("ytm_$key")?.title ?: key
-            }.getOrDefault(key)
-            notifier.notifyFailed(key, songTitle, "", e.message ?: "Download failed")
-            cleanupPartial(key, context)
-            Result.retry()
+            Log.e(TAG, "DOWNLOAD_UNEXPECTED_ERROR key=$key attempt=$runAttemptCount", e)
+            return@withContext handleRetryOrFail(
+                key = key,
+                song = song,
+                message = e.message ?: "Download failed",
+                holder = holder,
+                notifier = notifier,
+                permanent = false,
+            )
         }
     }
 
-    private fun cleanupPartial(key: String, context: Context) {
-        try {
-            File(File(context.filesDir, "downloads"), "$key.part").delete()
-        } catch (e: Exception) { /* nothing else to do */ }
+    private fun handleRetryOrFail(
+        key: String,
+        song: SongEntity,
+        message: String,
+        holder: DownloadStateHolder,
+        notifier: DownloadManager,
+        permanent: Boolean,
+    ): Result {
+        if (!permanent && runAttemptCount < MAX_WORK_ATTEMPTS) {
+            // WorkManager is retrying in the background with backoff: keep UI in Resolving
+            // rather than falsely telling the user "Download failed".
+            holder.setResolving(key, song.title, song.artist, song.id, song.artworkUrl ?: song.coverArtPath)
+            notifier.notifyProgress(key, song.title, song.artist, progress = null)
+            return Result.retry()
+        }
+        cleanupPartial(key)
+        holder.setFailed(key, message)
+        notifier.notifyFailed(key, song.title, song.artist, message)
+        return Result.failure()
     }
 
-    private suspend fun findSong(repo: SongRepository, key: String) =
-        repo.getSongById("ytm_$key") ?: repo.getAllSongsOnce().firstOrNull {
+    private data class PreparedDownloadMetadata(
+        val updatedSong: SongEntity,
+        val tagMetadata: MediaTagger.AudioTagMetadata,
+    )
+
+    private suspend fun prepareMetadataAndCover(
+        key: String,
+        song: SongEntity,
+        songRepo: SongRepository,
+    ): PreparedDownloadMetadata {
+        var currentSong = song
+        val coversDir = com.gratia.music.artwork.ArtworkCacheManager.coversDirectory(context)
+        val existingLocalCover = com.gratia.music.artwork.LocalArtworkProvider.resolveReadableFile(currentSong.coverArtPath)
+        var coverBytes: ByteArray? = runCatching {
+            existingLocalCover?.readBytes()?.takeIf { it.isNotEmpty() }
+        }.getOrNull()
+
+        val artworkCandidates = com.gratia.music.artwork.ArtworkCacheManager.archivalDownloadUrlsForSong(currentSong)
+        if (artworkCandidates.isNotEmpty()) {
+            try {
+                val savedArt = withTimeoutOrNull(4_500L) {
+                    com.gratia.music.artwork.ArtworkResolver.default.cacheManager
+                        .downloadHighestCandidate(
+                            coversDir = coversDir,
+                            keyPrefix = "cover_$key",
+                            candidateUrls = artworkCandidates,
+                        )
+                }
+                if (savedArt != null &&
+                    com.gratia.music.artwork.LocalArtworkProvider.shouldReplaceExisting(
+                        existingPath = currentSong.coverArtPath,
+                        existingSource = currentSong.coverSource,
+                        newWidth = savedArt.width,
+                        newHeight = savedArt.height,
+                    )
+                ) {
+                    songRepo.updateCoverArt(currentSong.id, savedArt.file.absolutePath, "downloaded_artwork")
+                    currentSong = currentSong.copy(
+                        coverArtPath = savedArt.file.absolutePath,
+                        coverSource = "downloaded_artwork",
+                    )
+                    coverBytes = runCatching { savedArt.file.readBytes() }.getOrNull() ?: coverBytes
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Artwork archival skipped for $key: ${e.message}")
+            }
+        }
+
+        var plainLrc: String? = null
+        var enhancedLrc: String? = null
+        try {
+            val lyricsEntity = withTimeoutOrNull(3_500L) {
+                LyricsRepository(GratiaApp.instance.database.lyricsDao())
+                    .getLyrics(currentSong, forceRefresh = false)
+            }
+            val rawText = lyricsEntity?.text?.takeIf { it.isNotBlank() }
+            if (rawText != null) {
+                when (val doc = com.gratia.music.lyrics.LyricsParser.parse(rawText)) {
+                    is com.gratia.music.lyrics.LyricsDocument.WordSynced -> {
+                        val plain = com.gratia.music.lyrics.runCatchingCompatToLrc(doc.lines)
+                        val enh = com.gratia.music.lyrics.runCatchingCompatToEnhancedLrc(doc.lines)
+                        plainLrc = plain ?: rawText
+                        enhancedLrc = enh
+                    }
+                    is com.gratia.music.lyrics.LyricsDocument.LineSynced -> {
+                        plainLrc = com.gratia.music.lyrics.runCatchingCompatToLrc(doc.lines) ?: rawText
+                    }
+                    is com.gratia.music.lyrics.LyricsDocument.Plain -> {
+                        plainLrc = doc.text.takeIf { it.isNotBlank() }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Lyrics prefetch skipped for $key: ${e.message}")
+        }
+
+        return PreparedDownloadMetadata(
+            updatedSong = currentSong,
+            tagMetadata = MediaTagger.AudioTagMetadata(
+                title = currentSong.title,
+                artist = currentSong.artist,
+                album = currentSong.album,
+                genre = currentSong.genre,
+                lyricsPlainLrc = plainLrc,
+                lyricsEnhancedLrc = enhancedLrc,
+                gratiaTrackId = currentSong.providerTrackId ?: key,
+                coverArtworkBytes = coverBytes,
+            ),
+        )
+    }
+
+    private fun cleanupPartial(key: String) {
+        val dirs = listOf(DownloadStore.stagingDir(context), DownloadStore.internalDownloadsDir(context))
+        for (dir in dirs) {
+            runCatching { File(dir, "$key.part").delete() }
+            runCatching { File(dir, "$key.meta").delete() }
+            runCatching { File(dir, "$key.stage").delete() }
+        }
+    }
+
+    private suspend fun findSong(repo: SongRepository, key: String, inputSongId: String?): SongEntity? {
+        if (!inputSongId.isNullOrBlank()) {
+            repo.getSongById(inputSongId)?.let { return it }
+        }
+        return repo.getSongById("ytm_$key") ?: repo.getAllSongsOnce().firstOrNull {
             it.providerTrackId == key || it.downloadKey() == key
         }
+    }
 
-    private fun extFor(source: com.gratia.music.provider.PlaybackSource): String {
-        val mime = source.mimeType ?: source.format ?: ""
+    private fun extFor(
+        source: com.gratia.music.provider.PlaybackSource,
+        responseContentType: String? = null,
+    ): String {
+        val mime = listOfNotNull(source.mimeType, responseContentType, source.format)
+            .joinToString(";")
+            .lowercase()
         return when {
             mime.contains("mp4") || mime.contains("m4a") || mime.contains("aac") -> "m4a"
             mime.contains("flac") -> "flac"
             mime.contains("mpeg") || mime.contains("mp3") -> "mp3"
+            mime.contains("webm") || mime.contains("opus") -> "webm"
+            mime.contains("ogg") -> "ogg"
             else -> "m4a"
         }
+    }
+
+    private fun mimeFor(
+        ext: String,
+        source: com.gratia.music.provider.PlaybackSource,
+        responseContentType: String?,
+    ): String = when (ext.lowercase()) {
+        "m4a" -> "audio/mp4"
+        "mp3" -> "audio/mpeg"
+        "flac" -> "audio/flac"
+        "ogg" -> "audio/ogg"
+        "webm" -> "audio/webm"
+        else -> source.mimeType?.substringBefore(';')
+            ?: responseContentType?.substringBefore(';')
+            ?: "audio/mp4"
     }
 }

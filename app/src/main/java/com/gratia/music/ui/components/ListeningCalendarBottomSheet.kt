@@ -45,7 +45,7 @@ fun ListeningCalendarBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = GratiaTheme.colors.background,
+        containerColor = com.gratia.music.ui.glass.LiquidGlassOverlayContainerColor(GratiaTheme.colors.background),
         dragHandle = null
     ) {
         Column(

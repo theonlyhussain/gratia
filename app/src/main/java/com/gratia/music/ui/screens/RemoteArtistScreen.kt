@@ -29,6 +29,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -73,7 +74,15 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import com.gratia.music.ui.glass.GlassPreset
+import com.gratia.music.ui.glass.LocalLiquidGlassBackdrop
+import com.gratia.music.ui.glass.LocalLiquidGlassState
+import com.gratia.music.ui.glass.liquidGlassChrome
+import com.gratia.music.ui.glass.optionalLayerBackdrop
+import com.gratia.music.ui.glass.rememberOptionalLayerBackdrop
+import com.kyant.backdrop.backdrops.LayerBackdrop
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -106,6 +115,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.gratia.music.GratiaApp
 import com.gratia.music.data.model.SongEntity
+import com.gratia.music.data.network.ArtistImageFetcher
 import com.gratia.music.data.network.NetworkMonitor
 import com.gratia.music.data.repository.SavedArtistRepository
 import com.gratia.music.player.PlayerViewModel
@@ -116,8 +126,10 @@ import com.gratia.music.provider.RemoteTrack
 import com.gratia.music.provider.RemoteDetailMerge
 import com.gratia.music.provider.RemoteTrackMapper
 import com.gratia.music.ui.LocalBottomPadding
+import com.gratia.music.ui.components.CoverArtImage
 import com.gratia.music.ui.components.DetailHeroArtwork
 import com.gratia.music.ui.components.DetailPageBackground
+import com.gratia.music.ui.components.PlayingIndicator
 import com.gratia.music.ui.components.artworkAtSize
 import com.gratia.music.ui.components.LARGE_ARTWORK_PX
 import com.gratia.music.ui.components.ROW_ARTWORK_PX
@@ -254,9 +266,31 @@ fun RemoteArtistScreen(
         }
     }
 
+    val onlineDataEnabled by remember { com.gratia.music.data.SettingsDataStore(context) }
+        .onlineDataEnabledFlow.collectAsState(initial = true)
+    val isOnline by NetworkMonitor.isOnline.collectAsState()
+    val isEffectiveOffline = com.gratia.music.data.local.LocalAudioAvailability.isEffectiveOffline(isOnline, onlineDataEnabled)
+
+    var fallbackHeroUrl by remember(channelId) { mutableStateOf<String?>(null) }
+    val resolvedHeroArtworkUrl = remember(artist?.artworkUrl, fallbackHeroUrl) {
+        artist?.artworkUrl?.takeIf { it.isNotBlank() } ?: fallbackHeroUrl
+    }
+    LaunchedEffect(artist?.id, artist?.name, artist?.artworkUrl, isEffectiveOffline) {
+        val currentArtist = artist ?: return@LaunchedEffect
+        if (currentArtist.artworkUrl.isNullOrBlank() &&
+            !isEffectiveOffline &&
+            RemoteDetailMerge.isRealName(currentArtist.name) &&
+            fallbackHeroUrl == null
+        ) {
+            fallbackHeroUrl = withContext(Dispatchers.IO) {
+                ArtistImageFetcher.getArtistPictureUrl(currentArtist.name)
+            }
+        }
+    }
+
     val listState = rememberLazyListState()
     val isDark = GratiaTheme.colors.isDark
-    val palette = rememberArtworkPalette(artist?.artworkUrl, dark = isDark)
+    val palette = rememberArtworkPalette(resolvedHeroArtworkUrl, dark = isDark)
 
     // Full artist song list, paged from the playlist the page links.
     var allSongs by remember(channelId) { mutableStateOf<List<RemoteTrack>>(emptyList()) }
@@ -291,7 +325,7 @@ fun RemoteArtistScreen(
         }
     }
 
-    LaunchedEffect(channelId, refreshNonce) {
+    LaunchedEffect(channelId, refreshNonce, isOnline, onlineDataEnabled) {
         Log.d("RemoteArtistScreen", "ARTIST_FETCH id=$channelId nonce=$refreshNonce")
         // Only the very first open waits behind a spinner; a cache hit has
         // already given the listener the page, and the refresh simply improves it.
@@ -299,7 +333,7 @@ fun RemoteArtistScreen(
         error = null
         isOffline = false
         try {
-            if (!NetworkMonitor.isCurrentlyOnline()) {
+            if (isEffectiveOffline) {
                 // Offline with a cached page is a usable page, not an error
                 // state — the cache branch above already filled it in.
                 if (artist == null) isOffline = true
@@ -373,6 +407,9 @@ fun RemoteArtistScreen(
 
     selectedSongForMenu?.let { song ->
         val isFav = favoriteSongIds.contains(song.id)
+        val librarySongIds by playerViewModel.librarySongIds.collectAsState()
+        val snackbarHostState = com.gratia.music.ui.LocalSnackbarHostState.current
+        val showAdd = song.id !in librarySongIds && !song.isDownloaded && !isFav
         SongMenuSheet(
             song = song,
             isFavorite = isFav,
@@ -387,6 +424,12 @@ fun RemoteArtistScreen(
             downloadState = playerViewModel.downloadStateFor(song),
             onDownload = { playerViewModel.downloadSong(song) },
             onRemoveDownload = { playerViewModel.removeDownload(song) },
+            onAddToLibrary = if (showAdd) {
+                {
+                    playerViewModel.addToLibrary(song)
+                    scope.launch { snackbarHostState.showSnackbar("Added '${song.title}' to Library") }
+                }
+            } else null,
             // Useful from an artist page; "Go to artist" would be circular.
             onGoToAlbum = song.providerAlbumId?.takeIf { it.isNotBlank() }?.let { id ->
                 { selectedSongForMenu = null; onNavigateToAlbum(id) }
@@ -449,9 +492,27 @@ fun RemoteArtistScreen(
                     (allSongs.ifEmpty { currentArtist.topSongs })
                         .distinctBy { it.videoId }
                 }
+                val glassState = LocalLiquidGlassState.current
+                val artistBg = palette.background
+                val paintArtistBackdrop: androidx.compose.ui.graphics.drawscope.ContentDrawScope.() -> Unit =
+                    remember(artistBg) {
+                        {
+                            drawRect(artistBg)
+                            drawContent()
+                        }
+                    }
+                val artistBackdrop = rememberOptionalLayerBackdrop(
+                    enabled = glassState.usesBackdropCapture,
+                    onDraw = paintArtistBackdrop,
+                )
 
-                ArtistDetailContent(
+                CompositionLocalProvider(
+                    LocalLiquidGlassBackdrop provides artistBackdrop
+                ) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        ArtistDetailContent(
                             artist = currentArtist,
+                            heroArtworkUrl = resolvedHeroArtworkUrl,
                             songs = pageSongs,
                             songsExhausted = songsContinuation == null,
                             onLoadMoreSongs = { songsLoadingMore = true },
@@ -501,7 +562,10 @@ fun RemoteArtistScreen(
                             },
                             onNavigateToAlbum = onNavigateToAlbum,
                             onNavigateToArtist = onNavigateToArtist,
+                            pageBackdrop = artistBackdrop,
                         )
+                    }
+                }
             }
         }
 
@@ -513,13 +577,24 @@ fun RemoteArtistScreen(
         // system clock and battery readout. It now clears the status bar and then
         // takes its own margin, so it is the first thing below the clock rather
         // than sitting in it.
+        val backGlassActive = LocalLiquidGlassState.current.isActive
         IconButton(
             onClick = onBack,
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .statusBarsPadding()
                 .padding(start = 8.dp, top = 6.dp)
-                .background(palette.background.copy(alpha = 0.35f), CircleShape),
+                .then(
+                    if (backGlassActive) {
+                        Modifier.liquidGlassChrome(
+                            shape = CircleShape,
+                            preset = GlassPreset.HEADER_CONTROL,
+                            tintColor = palette.background.copy(alpha = 0.25f),
+                        )
+                    } else {
+                        Modifier.background(palette.background.copy(alpha = 0.35f), CircleShape)
+                    }
+                ),
         ) {
             Icon(
                 imageVector = Icons.AutoMirrored.Filled.ArrowBack,
@@ -539,6 +614,7 @@ private data class DiscographyShelf(
 @Composable
 private fun ArtistDetailContent(
     artist: RemoteArtist,
+    heroArtworkUrl: String?,
     songs: List<RemoteTrack>,
     songsExhausted: Boolean,
     onLoadMoreSongs: () -> Unit,
@@ -556,6 +632,7 @@ private fun ArtistDetailContent(
     onShelfShowAll: (DiscographyShelf) -> Unit,
     onNavigateToAlbum: (String) -> Unit = {},
     onNavigateToArtist: (String) -> Unit = {},
+    pageBackdrop: LayerBackdrop? = null,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val artHeight = (maxWidth / ARTIST_PHOTO_RATIO)
@@ -563,10 +640,13 @@ private fun ArtistDetailContent(
             
         ArtistPageBackground(
             artist = artist,
+            heroArtworkUrl = heroArtworkUrl,
             palette = palette,
             artHeight = artHeight,
             listState = listState,
-            modifier = Modifier.matchParentSize(),
+            modifier = Modifier
+                .matchParentSize()
+                .optionalLayerBackdrop(pageBackdrop),
         )
 
         LazyColumn(
@@ -617,41 +697,26 @@ private fun ArtistDetailContent(
                 }
             }
 
-            // Top songs, paged sideways four at a time like the original grid.
+            // Top songs — spacious snapping columns of 4 stacked tracks with per-track covers and next-column peek.
             if (songs.isNotEmpty()) {
                 item(key = "top-songs") {
                     val top = remember(songs) { songs.take(MAX_ARTIST_SONGS) }
                     Column(Modifier.padding(top = SECTION_GAP)) {
-                    SectionHeading(
-                        title = "Top songs",
-                        palette = palette,
-                        onShowAll = if (songs.size > MAX_ARTIST_SONGS || !songsExhausted) {
-                            { onShowAllSongs() }
-                        } else null,
-                    )
-                    BoxWithConstraints {
-                        val columnWidth = trackColumnWidth(maxWidth)
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = PAGE_GUTTER),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            items(top.chunked(SONGS_PER_COLUMN)) { column ->
-                                Column(Modifier.width(columnWidth)) {
-                                    column.forEach { track ->
-                                        CompactSongRow(
-                                            track = track,
-                                            palette = palette,
-                                            isCurrent = currentSong?.providerTrackId == track.videoId,
-                                            isPlaying = isPlaying &&
-                                                currentSong?.providerTrackId == track.videoId,
-                                            onClick = { onSongClick(top, top.indexOf(track)) },
-                                            onLongPress = { onSongLongPress(track) },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
+                        SectionHeading(
+                            title = "Top songs",
+                            palette = palette,
+                            onShowAll = if (songs.size > MAX_ARTIST_SONGS || !songsExhausted) {
+                                { onShowAllSongs() }
+                            } else null,
+                        )
+                        ArtistTopSongsCarousel(
+                            tracks = top,
+                            palette = palette,
+                            currentSong = currentSong,
+                            isPlaying = isPlaying,
+                            onSongClick = onSongClick,
+                            onSongLongPress = onSongLongPress,
+                        )
                     }
                 }
             }
@@ -705,17 +770,10 @@ private fun ArtistDetailContent(
                                         .clickable { rel.id?.let(onNavigateToArtist) }
                                         .padding(vertical = 4.dp),
                                 ) {
-                                    AsyncImage(
-                                        model = ImageRequest.Builder(LocalContext.current)
-                                            .data(rel.artworkUrl)
-                                            .crossfade(true)
-                                            .build(),
-                                        contentDescription = rel.name,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .size(88.dp)
-                                            .clip(CircleShape)
-                                            .background(palette.elevated),
+                                    ArtistRowImage(
+                                        artistName = rel.name,
+                                        fallbackPath = rel.artworkUrl,
+                                        size = 88.dp,
                                     )
                                     Spacer(Modifier.height(8.dp))
                                     Text(
@@ -751,6 +809,7 @@ private fun ArtistDetailContent(
 @Composable
 private fun ArtistPageBackground(
     artist: RemoteArtist,
+    heroArtworkUrl: String?,
     palette: ArtworkPalette,
     artHeight: androidx.compose.ui.unit.Dp,
     listState: LazyListState,
@@ -765,9 +824,10 @@ private fun ArtistPageBackground(
         // offset to follow whatever the list did with item zero. This is the
         // same hero the album and playlist pages use (spec 68/69).
         DetailHeroArtwork(
-            artworkUrl = artist.artworkUrl,
+            artworkUrl = heroArtworkUrl,
             contentDescription = artist.name,
             palette = palette,
+            placeholderInitial = artist.name,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(artHeight)
@@ -851,12 +911,24 @@ private fun ArtistStatsRow(
 
 @Composable
 private fun StatChip(icon: ImageVector, text: String, palette: ArtworkPalette) {
+    val glassActive = LocalLiquidGlassState.current.isActive
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
-            .clip(CircleShape)
-            .background(palette.elevated.copy(alpha = 0.7f))
-            .border(0.5.dp, palette.divider, CircleShape)
+            .then(
+                if (glassActive) {
+                    Modifier.liquidGlassChrome(
+                        shape = CircleShape,
+                        preset = GlassPreset.FILTER_CHIP,
+                        tintColor = palette.elevated.copy(alpha = 0.45f),
+                    )
+                } else {
+                    Modifier
+                        .clip(CircleShape)
+                        .background(palette.elevated.copy(alpha = 0.7f))
+                        .border(0.5.dp, palette.divider, CircleShape)
+                }
+            )
             .padding(horizontal = 12.dp, vertical = 6.dp),
     ) {
         Icon(
@@ -900,6 +972,7 @@ private fun ActionRow(
         label = "saveScale",
     )
 
+    val glassActive = LocalLiquidGlassState.current.isActive
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -911,9 +984,20 @@ private fun ActionRow(
             modifier = Modifier
                 .size(50.dp)
                 .scale(scale)
-                .clip(CircleShape)
-                .background(palette.elevated.copy(alpha = 0.75f))
-                .border(0.5.dp, palette.divider, CircleShape)
+                .then(
+                    if (glassActive) {
+                        Modifier.liquidGlassChrome(
+                            shape = CircleShape,
+                            preset = GlassPreset.FLOATING_BUTTON,
+                            tintColor = palette.elevated.copy(alpha = 0.45f),
+                        )
+                    } else {
+                        Modifier
+                            .clip(CircleShape)
+                            .background(palette.elevated.copy(alpha = 0.75f))
+                            .border(0.5.dp, palette.divider, CircleShape)
+                    }
+                )
                 .clickable {
                     haptics.performHapticFeedback(
                         androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress
@@ -942,12 +1026,24 @@ private fun ActionRow(
 
 @Composable
 private fun PlayPill(palette: ArtworkPalette, onClick: () -> Unit, horizontalPadding: androidx.compose.ui.unit.Dp = 32.dp) {
+    val glassActive = LocalLiquidGlassState.current.isActive
     Row(
         modifier = Modifier
             .height(50.dp)
-            .clip(CircleShape)
-            .background(palette.elevated.copy(alpha = 0.75f))
-            .border(0.5.dp, palette.divider, CircleShape)
+            .then(
+                if (glassActive) {
+                    Modifier.liquidGlassChrome(
+                        shape = CircleShape,
+                        preset = GlassPreset.FLOATING_BUTTON,
+                        tintColor = palette.elevated.copy(alpha = 0.45f),
+                    )
+                } else {
+                    Modifier
+                        .clip(CircleShape)
+                        .background(palette.elevated.copy(alpha = 0.75f))
+                        .border(0.5.dp, palette.divider, CircleShape)
+                }
+            )
             .clickable(onClick = onClick)
             .padding(horizontal = horizontalPadding),
         horizontalArrangement = Arrangement.Center,
@@ -976,12 +1072,24 @@ private fun CircleIconButton(
     onClick: () -> Unit,
     size: androidx.compose.ui.unit.Dp = 50.dp,
 ) {
+    val glassActive = LocalLiquidGlassState.current.isActive
     Box(
         modifier = Modifier
             .size(size)
-            .clip(CircleShape)
-            .background(palette.elevated.copy(alpha = 0.75f))
-            .border(0.5.dp, palette.divider, CircleShape)
+            .then(
+                if (glassActive) {
+                    Modifier.liquidGlassChrome(
+                        shape = CircleShape,
+                        preset = GlassPreset.FLOATING_BUTTON,
+                        tintColor = palette.elevated.copy(alpha = 0.45f),
+                    )
+                } else {
+                    Modifier
+                        .clip(CircleShape)
+                        .background(palette.elevated.copy(alpha = 0.75f))
+                        .border(0.5.dp, palette.divider, CircleShape)
+                }
+            )
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -1074,10 +1182,59 @@ private fun SectionHeading(
     }
 }
 
-/** the original CompactSongRow, for the artist top-songs grid. */
+@Composable
+internal fun ArtistTopSongsCarousel(
+    tracks: List<RemoteTrack>,
+    palette: ArtworkPalette,
+    currentSong: SongEntity?,
+    isPlaying: Boolean,
+    onSongClick: (List<RemoteTrack>, Int) -> Unit,
+    onSongLongPress: (RemoteTrack) -> Unit,
+) {
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val columnWidth = topSongsColumnWidth(maxWidth)
+        val topSongsRowState = rememberLazyListState()
+        val snapFling = rememberSnapFlingBehavior(lazyListState = topSongsRowState)
+        val columns = remember(tracks) { tracks.chunked(SONGS_PER_COLUMN) }
+
+        LazyRow(
+            state = topSongsRowState,
+            flingBehavior = snapFling,
+            contentPadding = PaddingValues(horizontal = PAGE_GUTTER),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            items(
+                items = columns,
+                key = { col -> col.firstOrNull()?.videoId ?: col.hashCode() },
+            ) { column ->
+                Column(
+                    modifier = Modifier.width(columnWidth),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    column.forEach { track ->
+                        val isTrackActive = currentSong != null && (
+                            currentSong.providerTrackId == track.videoId ||
+                                currentSong.id == "ytm_${track.videoId}"
+                            )
+                        CompactSongRow(
+                            track = track,
+                            palette = palette,
+                            isCurrent = isTrackActive,
+                            isPlaying = isTrackActive && isPlaying,
+                            onClick = { onSongClick(tracks, tracks.indexOf(track).coerceAtLeast(0)) },
+                            onLongPress = { onSongLongPress(track) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Top Songs row: square 48dp song artwork + crisp title/artist + active indicator + menu trigger. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun CompactSongRow(
+internal fun CompactSongRow(
     track: RemoteTrack,
     palette: ArtworkPalette,
     isCurrent: Boolean,
@@ -1088,29 +1245,34 @@ private fun CompactSongRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
             .combinedClickable(onClick = onClick, onLongClick = onLongPress)
-            .padding(vertical = 4.dp),
+            .padding(vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        AsyncImage(
-            model = ImageRequest.Builder(LocalContext.current)
-                .data(artworkAtSize(track.artworkUrl, ROW_ARTWORK_PX))
-                .crossfade(true)
-                .build(),
-            contentDescription = null,
-            modifier = Modifier
-                .size(48.dp)
-                .clip(RoundedCornerShape(7.dp))
-                .background(palette.elevated),
+        CoverArtImage(
+            coverArtPath = track.artworkUrl,
+            title = track.title,
+            artist = track.artistDisplay,
+            size = 48.dp,
+            cornerRadius = 6.dp,
+            fontSize = 16.sp,
         )
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
+                if (isCurrent) {
+                    PlayingIndicator(
+                        color = palette.accent,
+                        isPaused = !isPlaying,
+                        modifier = Modifier.padding(end = 6.dp),
+                    )
+                }
                 Text(
                     text = track.title,
                     style = GratiaTheme.typography.section,
                     fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold,
-                    color = if (isCurrent && isPlaying) palette.accent else palette.onBackground,
+                    color = if (isCurrent) palette.accent else palette.onBackground,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
@@ -1177,10 +1339,12 @@ private fun ReleaseCard(
             ),
     ) {
         AsyncImage(
-            model = ImageRequest.Builder(LocalContext.current)
-                .data(artworkAtSize(artworkUrl, LARGE_ARTWORK_PX))
-                .crossfade(true)
-                .build(),
+            model = com.gratia.music.ui.components.rememberArtworkRequest(
+                coverArtPath = artworkUrl,
+                sizePx = com.gratia.music.ui.components.LARGE_ARTWORK_PX,
+                crossfadeMs = 200,
+                preserveAspectRatio = true,
+            ),
             contentDescription = title,
             contentScale = ContentScale.Crop,
             modifier = Modifier
@@ -1234,24 +1398,30 @@ private fun ShelfGridPage(
     LaunchedEffect(nearEnd, hasMore, isLoadingMore) {
         if (nearEnd && hasMore && !isLoadingMore) onLoadMore()
     }
-    Column(Modifier.fillMaxSize().background(palette.background)) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.background)
+            .statusBarsPadding(),
+    ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = onBack) {
-                Icon(
-                    Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "Back",
-                    tint = palette.onBackground,
-                )
-            }
+            com.gratia.music.ui.components.CollectionHeaderButton(
+                icon = Icons.AutoMirrored.Filled.ArrowBack,
+                contentDescription = "Back",
+                onClick = onBack,
+            )
+            Spacer(Modifier.width(12.dp))
             Text(
                 text = shelf.title,
                 style = GratiaTheme.typography.title,
                 color = palette.onBackground,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
         LazyVerticalGrid(
@@ -1295,9 +1465,19 @@ private fun ShelfGridPage(
     }
 }
 
-/** Grid of one column of top songs — the width the original trackColumnWidth computes. */
+/**
+ * Width of a single 4-track Top Songs column: ~83% of the viewport width so each song
+ * has generous room for its 48dp square artwork and title, while the next column's covers
+ * peek invitingly from the right edge (matching the YouTube Music / SimpMusic layout).
+ */
+internal fun topSongsColumnWidth(available: androidx.compose.ui.unit.Dp): androidx.compose.ui.unit.Dp {
+    val maxSingleColumn = (available - PAGE_GUTTER * 2).coerceAtLeast(200.dp)
+    val preferred = (available * 0.83f).coerceIn(260.dp, 380.dp)
+    return preferred.coerceAtMost(maxSingleColumn)
+}
+
 private fun trackColumnWidth(available: androidx.compose.ui.unit.Dp): androidx.compose.ui.unit.Dp =
-    ((available - PAGE_GUTTER * 2) / 2.4f)
+    topSongsColumnWidth(available)
 
 /** The discography shelves an artist page offers, from what the catalogue returned. */
 private fun RemoteArtist.discographyShelves(): List<DiscographyShelf> = buildList {

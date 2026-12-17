@@ -66,15 +66,18 @@ fun BrowseCategoryScreen(
     var isOffline by remember { mutableStateOf(false) }
     var refreshNonce by remember { mutableStateOf(0) }
 
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val settingsDataStore = remember { com.gratia.music.data.SettingsDataStore(context) }
+    val onlineDataEnabled by settingsDataStore.onlineDataEnabledFlow.collectAsState(initial = true)
     val currentSong by playerViewModel.currentSong.collectAsState()
     val isPlaying by playerViewModel.isPlaying.collectAsState()
     val isOnline by com.gratia.music.data.network.NetworkMonitor.isOnline.collectAsState()
 
-    LaunchedEffect(category, refreshNonce, isOnline) {
-        if (!isOnline) {
-            // A category page is entirely remote: with no network there is
-            // nothing to render and nothing worth pretending about.
-            isOffline = page == null
+    LaunchedEffect(category, refreshNonce, isOnline, onlineDataEnabled) {
+        if (com.gratia.music.data.local.LocalAudioAvailability.isEffectiveOffline(isOnline, onlineDataEnabled)) {
+            page = null
+            error = null
+            isOffline = true
             isLoading = false
             return@LaunchedEffect
         }

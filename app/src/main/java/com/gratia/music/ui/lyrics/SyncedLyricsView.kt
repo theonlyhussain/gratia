@@ -101,12 +101,14 @@ fun SyncedLyricsView(
     textSizeMultiplier: Float = 1.0f,
     textAlignment: TextAlign = TextAlign.Center,
     onTapLyricsView: (() -> Unit)? = null,
-    animateWordFill: Boolean = true
+    animateWordFill: Boolean = true,
+    allowTopOverscrollHandoff: Boolean = false
 ) {
     val context = LocalContext.current
     val settingsDataStore = remember(context) { SettingsDataStore(context) }
     val reduceAnimation by settingsDataStore.reduceAnimationFlow.collectAsState(initial = false)
     val scrollDebug by settingsDataStore.lyricsScrollDebugFlow.collectAsState(initial = false)
+    val developerMode by settingsDataStore.developerModeFlow.collectAsState(initial = false)
     val blurUnfocused by settingsDataStore.blurUnfocusedLyricsFlow.collectAsState(initial = true)
 
     val adjustedPlaybackTimeProvider = remember(syncOffset) {
@@ -274,6 +276,7 @@ fun SyncedLyricsView(
         // The whole page gives when it is pulled past its end — see [IosBounce].
         IosBounce(
             state = listState,
+            allowTopOverscrollHandoff = allowTopOverscrollHandoff,
             modifier = Modifier.fillMaxSize()
         ) {
         LazyColumn(
@@ -339,7 +342,12 @@ fun SyncedLyricsView(
         // Drawn over the page, and only when asked for: it recomposes on every
         // frame of playback, since the numbers are read off the clock as it
         // moves.
-        if (scrollDebug) {
+        if (LyricsDebugPolicy.shouldRenderScrollDebug(
+                isDebugBuild = com.gratia.music.BuildConfig.DEBUG,
+                isDeveloperMode = developerMode,
+                scrollDebugEnabled = scrollDebug,
+            )
+        ) {
             LyricsScrollDebugOverlay(
                 listState = listState,
                 activeGroup = activeGroup,

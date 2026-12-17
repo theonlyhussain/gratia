@@ -54,6 +54,7 @@ object ListeningSession {
      */
     fun shouldWriteEvent(deltaMs: Long, totalMs: Long, completed: Boolean, skipped: Boolean): Boolean = when {
         completed -> totalMs > 0
+        skipped -> totalMs >= ListeningRules.PLAY_COUNT_MIN_SECONDS * 1000L || deltaMs >= MIN_EVENT_DELTA_MS
         else -> deltaMs >= MIN_EVENT_DELTA_MS
     }
 

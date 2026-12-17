@@ -58,6 +58,9 @@ interface SongDao {
     @Query("SELECT * FROM songs WHERE isDownloaded = 1 ORDER BY updatedAt DESC")
     fun getDownloadedSongs(): Flow<List<SongEntity>>
 
+    @Query("SELECT * FROM songs WHERE isDownloaded = 1 ORDER BY updatedAt DESC")
+    suspend fun getDownloadedSongsOnce(): List<SongEntity>
+
     @Query("SELECT DISTINCT artist FROM songs WHERE lastPlayedAt IS NOT NULL ORDER BY lastPlayedAt DESC LIMIT :limit")
     fun getRecentArtists(limit: Int = 10): Flow<List<String>>
 
@@ -109,8 +112,20 @@ interface SongDao {
     @Query("SELECT * FROM songs WHERE localUri = :localUri LIMIT 1")
     suspend fun getSongByLocalUri(localUri: String): SongEntity?
 
+    @Query("SELECT * FROM songs WHERE downloadPath = :downloadPath LIMIT 1")
+    suspend fun getSongByDownloadPath(downloadPath: String): SongEntity?
+
+    @Query("SELECT * FROM songs WHERE storagePath = :storagePath LIMIT 1")
+    suspend fun getSongByStoragePath(storagePath: String): SongEntity?
+
+    @Query("SELECT COUNT(*) FROM songs WHERE coverArtPath = :coverPath AND id != :excludeSongId")
+    suspend fun countSongsUsingCoverArt(coverPath: String, excludeSongId: String): Int
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSong(song: SongEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertSongIfAbsent(song: SongEntity)
 
     @Update
     suspend fun updateSong(song: SongEntity)
@@ -145,6 +160,9 @@ interface SongDao {
     @Query("UPDATE songs SET genre = :genre, updatedAt = :now WHERE id = :id")
     suspend fun updateGenre(id: String, genre: String, now: Long = System.currentTimeMillis())
 
+    @Query("UPDATE songs SET durationMs = :durationMs, updatedAt = :now WHERE id = :id AND durationMs <= 0")
+    suspend fun updateDurationMsIfMissing(id: String, durationMs: Long, now: Long = System.currentTimeMillis())
+
     @Query("SELECT DISTINCT genre FROM songs WHERE genre IS NOT NULL AND genre != '' ORDER BY genre ASC")
     fun getDistinctGenres(): Flow<List<String>>
 
@@ -168,4 +186,23 @@ interface SongDao {
 
     @Query("UPDATE songs SET isDownloaded = :isDownloaded, downloadPath = :downloadPath, updatedAt = :now WHERE id = :id")
     suspend fun updateDownloadState(id: String, isDownloaded: Boolean, downloadPath: String?, now: Long = System.currentTimeMillis())
+
+    @Query("""
+        UPDATE songs SET
+            isDownloaded = 1,
+            downloadPath = :downloadPath,
+            fileSizeBytes = :fileSizeBytes,
+            format = COALESCE(:format, format),
+            bitrate = COALESCE(:bitrate, bitrate),
+            updatedAt = :now
+        WHERE id = :id
+    """)
+    suspend fun markDownloadComplete(
+        id: String,
+        downloadPath: String,
+        fileSizeBytes: Long,
+        format: String?,
+        bitrate: Int?,
+        now: Long = System.currentTimeMillis(),
+    )
 }

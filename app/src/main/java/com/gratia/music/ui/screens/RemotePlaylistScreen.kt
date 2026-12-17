@@ -1,11 +1,9 @@
 package com.gratia.music.ui.screens
 
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -13,25 +11,18 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -47,37 +38,26 @@ import com.gratia.music.provider.RemotePlaylist
 import com.gratia.music.provider.RemoteTrackMapper
 import com.gratia.music.ui.LocalBottomPadding
 import com.gratia.music.ui.components.AddToPlaylistSheet
-import com.gratia.music.ui.components.DetailCircleButton
-import com.gratia.music.ui.components.DetailHero
-import com.gratia.music.ui.components.DetailPageBackground
+import com.gratia.music.ui.components.CollectionDetailActions
+import com.gratia.music.ui.components.CollectionDetailHeader
+import com.gratia.music.ui.components.CollectionDetailHero
+import com.gratia.music.ui.components.CollectionTrackRow
 import com.gratia.music.ui.components.DetailPageSkeleton
-import com.gratia.music.ui.components.DetailPlayPill
 import com.gratia.music.ui.components.GratiaText
 import com.gratia.music.ui.components.SongMenuSheet
-import com.gratia.music.ui.components.SongRow
 import com.gratia.music.ui.theme.GratiaTheme
 import com.gratia.music.ui.theme.Inter
 import com.gratia.music.ui.theme.SpaceGrotesk
-import com.gratia.music.ui.theme.rememberArtworkPalette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * A remote playlist, set in the same visual language as the artist and album
- * pages (spec 28–31).
+ * A remote playlist, drawn as the same collection page as a local playlist.
  *
- * What this replaces: a flat page with a 200dp rounded square of artwork on it
- * and a single two-stop gradient behind. Playlist used to be the odd page out —
- * no full-bleed sleeve, no dissolve, no mesh. It now opens with the shared
- * [DetailHero], so the sleeve dissolves into the page's own colours exactly as
- * the artist page's photograph does, and the back control and action row are the
- * shared detail-page chrome (spec 68–71).
- *
- * Everything on the page is drawn from one palette read off the playlist's own
- * artwork, so the ground, the wash under the sleeve and the text all agree with
- * the cover the listener tapped.
+ * Same header, sleeve, title block, actions and track rows as the offline
+ * collection page. The playlist's own artwork is the sleeve; its remote tracks
+ * are text-only rows, because a remote track has no per-row artwork to show.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RemotePlaylistScreen(
     playlistId: String,
@@ -94,11 +74,23 @@ fun RemotePlaylistScreen(
     var selectedSongForMenu by remember { mutableStateOf<SongEntity?>(null) }
     var showAddToPlaylistFor by remember { mutableStateOf<SongEntity?>(null) }
 
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val settingsDataStore = remember { com.gratia.music.data.SettingsDataStore(context) }
+    val onlineDataEnabled by settingsDataStore.onlineDataEnabledFlow.collectAsState(initial = true)
+    val isOnline by com.gratia.music.data.network.NetworkMonitor.isOnline.collectAsState()
+
     val currentSong by playerViewModel.currentSong.collectAsState()
     val isPlaying by playerViewModel.isPlaying.collectAsState()
     val favoriteSongIds by playerViewModel.favoriteSongIds.collectAsState()
 
-    LaunchedEffect(playlistId) {
+    LaunchedEffect(playlistId, isOnline, onlineDataEnabled) {
+        if (com.gratia.music.data.local.LocalAudioAvailability.isEffectiveOffline(isOnline, onlineDataEnabled)) {
+            if (playlist == null) {
+                error = if (!onlineDataEnabled) "Online data is disabled." else "You're offline. Connect to view this playlist."
+            }
+            isLoading = false
+            return@LaunchedEffect
+        }
         isLoading = true
         error = null
         try {
@@ -118,6 +110,10 @@ fun RemotePlaylistScreen(
     }
 
     selectedSongForMenu?.let { song ->
+        val librarySongIds by playerViewModel.librarySongIds.collectAsState()
+        val snackbarHostState = com.gratia.music.ui.LocalSnackbarHostState.current
+        val scope = rememberCoroutineScope()
+        val showAdd = song.id !in librarySongIds && !song.isDownloaded && !song.isFavorite
         SongMenuSheet(
             song = song,
             isFavorite = favoriteSongIds.contains(song.id),
@@ -132,6 +128,12 @@ fun RemotePlaylistScreen(
             downloadState = playerViewModel.downloadStateFor(song),
             onDownload = { playerViewModel.downloadSong(song) },
             onRemoveDownload = { playerViewModel.removeDownload(song) },
+            onAddToLibrary = if (showAdd) {
+                {
+                    playerViewModel.addToLibrary(song)
+                    scope.launch { snackbarHostState.showSnackbar("Added '${song.title}' to Library") }
+                }
+            } else null,
             onGoToArtist = song.providerArtistId?.takeIf { it.isNotBlank() }?.let { id ->
                 { selectedSongForMenu = null; onNavigateToArtist(id) }
             },
@@ -148,191 +150,143 @@ fun RemotePlaylistScreen(
         )
     }
 
-    // The page's ground is the playlist's own colour from the first frame the
-    // artwork is known — before the tracks land, the sleeve on the skeleton is
-    // already tinting the page it sits on (spec 31/70).
-    val palette = rememberArtworkPalette(playlist?.artworkUrl)
-
-    Scaffold(
-        containerColor = palette.background,
-        topBar = {
-            TopAppBar(
-                title = { },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back",
-                            tint = palette.onBackground,
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
+    val currentPlaylist = playlist
+    val trackEntities = remember(currentPlaylist) {
+        val playlistArt = currentPlaylist?.artworkUrl
+        currentPlaylist?.tracks?.map { track ->
+            val entity = RemoteTrackMapper.toSongEntity(track)
+            entity.copy(
+                artworkUrl = entity.artworkUrl ?: playlistArt,
+                coverArtPath = entity.coverArtPath ?: playlistArt
             )
-        }
-    ) { padding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-        ) {
-            when {
-                isLoading -> {
-                    // Skeleton, not a spinner: the known title first, page-shaped
-                    // geometry for the rest (spec 47/48).
-                    DetailPageSkeleton(knownTitle = knownTitle)
-                }
-                error != null || playlist == null -> {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            GratiaText(
-                                text = error ?: "Playlist not found",
-                                style = GratiaTheme.typography.body,
-                                color = GratiaTheme.colors.textSecondary
-                            )
-                            Spacer(Modifier.height(16.dp))
-                            Button(
-                                onClick = onBack,
-                                colors = ButtonDefaults.buttonColors(containerColor = GratiaTheme.colors.accent)
-                            ) {
-                                Text("Go Back", color = Color.White)
-                            }
-                        }
-                    }
-                }
-                else -> {
-                    val currentPlaylist = playlist!!
-                    val trackEntities = remember(currentPlaylist) {
-                        currentPlaylist.tracks.map { RemoteTrackMapper.toSongEntity(it) }
-                    }
-                    val bottomInset = LocalBottomPadding.current
+        } ?: emptyList()
+    }
+    val bottomInset = LocalBottomPadding.current
 
-                    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                        // A full-bleed sleeve, matching the artist page's
-                        // proportions: as tall as the page is wide, capped so the
-                        // actions stay reachable without scrolling on short
-                        // screens.
-                        val heroHeight = maxWidth.coerceAtMost(maxHeight * 0.52f)
-                        // The wash holds exactly under the sleeve and then starts
-                        // its settle — so the artwork's last row of pixels meets
-                        // the colour the page is made of (spec 30/70).
-                        val washFraction = (heroHeight / maxHeight).coerceIn(0.28f, 0.72f)
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(GratiaTheme.colors.background)
+    ) {
+        CollectionDetailHeader(onBack = onBack)
 
-                        DetailPageBackground(
-                            palette = palette,
-                            modifier = Modifier.matchParentSize(),
-                            washFraction = washFraction,
+        when {
+            isLoading -> {
+                DetailPageSkeleton(knownTitle = knownTitle)
+            }
+
+            error != null || currentPlaylist == null -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        GratiaText(
+                            text = error ?: "Playlist not found",
+                            style = GratiaTheme.typography.body,
+                            color = GratiaTheme.colors.textSecondary
                         )
-
-                        LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(
-                                bottom = bottomInset + GratiaTheme.spacing.heroLarge
-                            ),
+                        Spacer(Modifier.height(16.dp))
+                        Button(
+                            onClick = onBack,
+                            colors = ButtonDefaults.buttonColors(containerColor = GratiaTheme.colors.accent)
                         ) {
-                            item(key = "hero") {
-                                DetailHero(
-                                    artworkUrl = currentPlaylist.artworkUrl,
-                                    palette = palette,
-                                    title = currentPlaylist.title,
-                                    height = heroHeight,
-                                    subtitle = currentPlaylist.author?.takeIf { it.isNotBlank() },
-                                    meta = trackCountText(currentPlaylist),
-                                    titleSize = 30.sp,
+                            Text("Go Back", color = Color.White)
+                        }
+                    }
+                }
+            }
+
+            else -> {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        top = GratiaTheme.spacing.small,
+                        bottom = bottomInset + GratiaTheme.spacing.heroLarge
+                    )
+                ) {
+                    item(key = "hero") {
+                        CollectionDetailHero(
+                            artwork = currentPlaylist.artworkUrl,
+                            title = currentPlaylist.title,
+                            subtitle = currentPlaylist.author?.takeIf { it.isNotBlank() },
+                            meta = trackCountText(currentPlaylist),
+                        )
+                    }
+
+                    if (trackEntities.isNotEmpty()) {
+                        item(key = "actions") {
+                            Spacer(Modifier.height(GratiaTheme.spacing.mediumLarge))
+                            CollectionDetailActions(
+                                onPlay = {
+                                    playerViewModel.playSong(
+                                        trackEntities.first(),
+                                        trackEntities,
+                                        PlaybackOrigin.PLAYLIST,
+                                    )
+                                },
+                                onShuffle = {
+                                    val shuffled = trackEntities.shuffled()
+                                    playerViewModel.playSong(
+                                        shuffled.first(),
+                                        shuffled,
+                                        PlaybackOrigin.PLAYLIST,
+                                    )
+                                },
+                            )
+                            Spacer(Modifier.height(GratiaTheme.spacing.mediumSmall))
+                        }
+                    }
+
+                    // Where a description exists it sits between the actions
+                    // and the tracks, on the page's own ground.
+                    if (!currentPlaylist.description.isNullOrBlank()) {
+                        item(key = "about") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(
+                                        start = GratiaTheme.spacing.mediumLarge,
+                                        end = GratiaTheme.spacing.mediumLarge,
+                                        top = GratiaTheme.spacing.mediumSmall,
+                                        bottom = GratiaTheme.spacing.small
+                                    )
+                            ) {
+                                Text(
+                                    text = "About this playlist",
+                                    fontFamily = SpaceGrotesk,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 16.sp,
+                                    color = GratiaTheme.colors.textPrimary,
                                 )
-                            }
-
-                            // Play / Shuffle in the shared detail-page chrome. A
-                            // playlist has no local save state, so nothing is
-                            // offered that cannot be honoured (spec 29).
-                            if (trackEntities.isNotEmpty()) {
-                                item(key = "actions") {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 24.dp, vertical = 4.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(
-                                            10.dp, Alignment.CenterHorizontally
-                                        ),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        DetailCircleButton(
-                                            icon = Icons.Default.Shuffle,
-                                            contentDescription = "Shuffle",
-                                            palette = palette,
-                                            onClick = {
-                                                val shuffled = trackEntities.shuffled()
-                                                playerViewModel.playSong(
-                                                    shuffled.first(),
-                                                    shuffled,
-                                                    PlaybackOrigin.PLAYLIST,
-                                                )
-                                            },
-                                        )
-                                        DetailPlayPill(
-                                            palette = palette,
-                                            onClick = {
-                                                playerViewModel.playSong(
-                                                    trackEntities.first(),
-                                                    trackEntities,
-                                                    PlaybackOrigin.PLAYLIST,
-                                                )
-                                            },
-                                        )
-                                    }
-                                }
-                            }
-
-                            // About the playlist — where a description exists, in
-                            // the same continuing wash as the artist and album
-                            // About sections, with no separate card (spec 36/71).
-                            if (!currentPlaylist.description.isNullOrBlank()) {
-                                item(key = "about") {
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(start = 24.dp, end = 24.dp, top = 14.dp, bottom = 10.dp)
-                                    ) {
-                                        Text(
-                                            text = "About this playlist",
-                                            fontFamily = SpaceGrotesk,
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontSize = 16.sp,
-                                            color = palette.onBackground,
-                                        )
-                                        Spacer(Modifier.height(6.dp))
-                                        Text(
-                                            text = currentPlaylist.description,
-                                            fontFamily = Inter,
-                                            fontWeight = FontWeight.Medium,
-                                            fontSize = 14.sp,
-                                            lineHeight = 20.sp,
-                                            color = palette.onBackgroundVariant,
-                                            maxLines = 4,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                            }
-
-                            itemsIndexed(trackEntities, key = { _, s -> s.id }) { index, song ->
-                                SongRow(
-                                    song = song,
-                                    index = index,
-                                    isActive = currentSong?.id == song.id,
-                                    isPlaying = currentSong?.id == song.id && isPlaying,
-                                    onClick = {
-                                        playerViewModel.playSong(
-                                            song,
-                                            trackEntities,
-                                            PlaybackOrigin.PLAYLIST,
-                                        )
-                                    },
-                                    onMoreClick = { selectedSongForMenu = song },
-                                    modifier = Modifier.padding(horizontal = 8.dp)
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = currentPlaylist.description,
+                                    fontFamily = Inter,
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 14.sp,
+                                    lineHeight = 20.sp,
+                                    color = GratiaTheme.colors.textSecondary,
+                                    maxLines = 4,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
+                    }
+
+                    itemsIndexed(trackEntities, key = { _, s -> s.id }) { index, song ->
+                        CollectionTrackRow(
+                            song = song,
+                            index = index,
+                            isActive = currentSong?.id == song.id,
+                            isPlaying = currentSong?.id == song.id && isPlaying,
+                            onClick = {
+                                playerViewModel.playSong(
+                                    song,
+                                    trackEntities,
+                                    PlaybackOrigin.PLAYLIST,
+                                )
+                            },
+                            onMoreClick = { selectedSongForMenu = song },
+                            modifier = Modifier.padding(horizontal = GratiaTheme.spacing.small)
+                        )
                     }
                 }
             }

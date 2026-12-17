@@ -6,6 +6,13 @@ import androidx.room.Query
 import com.gratia.music.data.model.ListeningEventEntity
 import com.gratia.music.data.model.DailyListeningSummary
 
+data class ListeningEventTimeSlice(
+    val timestamp: Long,
+    val listenedSeconds: Long,
+    val qualifiedPlay: Boolean,
+    val completed: Boolean,
+)
+
 @Dao
 interface ListeningEventDao {
     @Insert
@@ -45,14 +52,17 @@ interface ListeningEventDao {
                (SELECT e2.artworkUrl FROM listening_events e2
                   WHERE e2.artist = resolved.artist
                     AND e2.artworkUrl IS NOT NULL AND e2.artworkUrl != ''
-                  ORDER BY e2.listenedSeconds DESC LIMIT 1) AS artworkUrl
+                  ORDER BY e2.listenedSeconds DESC LIMIT 1) AS artworkUrl,
+               SUM(CASE WHEN resolved.qualifiedPlay = 1 OR resolved.completed = 1 THEN 1 ELSE 0 END) AS plays
         FROM (
             SELECT COALESCE(NULLIF(e.artist, ''), NULLIF(s.artist, ''), '') AS artist,
-                   e.listenedSeconds AS listenedSeconds
+                   e.listenedSeconds AS listenedSeconds,
+                   e.qualifiedPlay AS qualifiedPlay,
+                   e.completed AS completed
             FROM listening_events e
             LEFT JOIN songs s ON e.songId = s.id
             WHERE e.timestamp >= :startTimestamp AND e.timestamp <= :endTimestamp
-              AND e.listenedSeconds > 0
+              AND (e.listenedSeconds > 0 OR e.qualifiedPlay = 1 OR e.completed = 1)
         ) AS resolved
         WHERE resolved.artist != ''
         GROUP BY resolved.artist
@@ -74,16 +84,19 @@ interface ListeningEventDao {
                (SELECT e2.artworkUrl FROM listening_events e2
                   WHERE e2.songId = resolved.songId
                     AND e2.artworkUrl IS NOT NULL AND e2.artworkUrl != ''
-                  ORDER BY e2.listenedSeconds DESC LIMIT 1) AS artworkUrl
+                  ORDER BY e2.listenedSeconds DESC LIMIT 1) AS artworkUrl,
+               SUM(CASE WHEN resolved.qualifiedPlay = 1 OR resolved.completed = 1 THEN 1 ELSE 0 END) AS plays
         FROM (
             SELECT e.songId AS songId,
                    COALESCE(NULLIF(e.title, ''), NULLIF(s.title, ''), '') AS title,
                    COALESCE(NULLIF(e.artist, ''), NULLIF(s.artist, ''), '') AS artist,
-                   e.listenedSeconds AS listenedSeconds
+                   e.listenedSeconds AS listenedSeconds,
+                   e.qualifiedPlay AS qualifiedPlay,
+                   e.completed AS completed
             FROM listening_events e
             LEFT JOIN songs s ON e.songId = s.id
             WHERE e.timestamp >= :startTimestamp AND e.timestamp <= :endTimestamp
-              AND e.listenedSeconds > 0
+              AND (e.listenedSeconds > 0 OR e.qualifiedPlay = 1 OR e.completed = 1)
         ) AS resolved
         GROUP BY resolved.songId
         ORDER BY totalSeconds DESC
@@ -104,15 +117,18 @@ interface ListeningEventDao {
                (SELECT e2.artworkUrl FROM listening_events e2
                   WHERE e2.album = resolved.name
                     AND e2.artworkUrl IS NOT NULL AND e2.artworkUrl != ''
-                  ORDER BY e2.listenedSeconds DESC LIMIT 1) AS artworkUrl
+                  ORDER BY e2.listenedSeconds DESC LIMIT 1) AS artworkUrl,
+               SUM(CASE WHEN resolved.qualifiedPlay = 1 OR resolved.completed = 1 THEN 1 ELSE 0 END) AS plays
         FROM (
             SELECT COALESCE(NULLIF(e.album, ''), NULLIF(s.album, ''), '') AS name,
                    COALESCE(NULLIF(e.artist, ''), NULLIF(s.artist, ''), '') AS artist,
-                   e.listenedSeconds AS listenedSeconds
+                   e.listenedSeconds AS listenedSeconds,
+                   e.qualifiedPlay AS qualifiedPlay,
+                   e.completed AS completed
             FROM listening_events e
             LEFT JOIN songs s ON e.songId = s.id
             WHERE e.timestamp >= :startTimestamp AND e.timestamp <= :endTimestamp
-              AND e.listenedSeconds > 0
+              AND (e.listenedSeconds > 0 OR e.qualifiedPlay = 1 OR e.completed = 1)
         ) AS resolved
         WHERE resolved.name != ''
         GROUP BY resolved.name
@@ -128,12 +144,26 @@ interface ListeningEventDao {
     """)
     suspend fun getTotalListeningSeconds(startTimestamp: Long, endTimestamp: Long): Long?
 
-    /** Completed plays inside a period — the count the Replay hero shows. */
+    /** Qualifying plays inside a period — matches [ListeningRules.countsAsPlay]. */
     @Query("""
         SELECT COUNT(*) FROM listening_events
-        WHERE timestamp >= :startTimestamp AND timestamp <= :endTimestamp AND completed = 1
+        WHERE timestamp >= :startTimestamp AND timestamp <= :endTimestamp
+          AND (qualifiedPlay = 1 OR completed = 1)
     """)
     suspend fun getCompletedPlayCount(startTimestamp: Long, endTimestamp: Long): Long
+
+    @Query("""
+        SELECT timestamp, listenedSeconds, qualifiedPlay, completed
+        FROM listening_events
+        WHERE timestamp >= :startTimestamp AND timestamp <= :endTimestamp
+          AND (listenedSeconds > 0 OR qualifiedPlay = 1 OR completed = 1)
+        ORDER BY timestamp ASC
+    """)
+    suspend fun getEventsInRange(startTimestamp: Long, endTimestamp: Long): List<ListeningEventTimeSlice>
+
+    /** Emits whenever rows are added, updated, or cleared so stats screens refresh live. */
+    @Query("SELECT COUNT(*) * 1000003 + COALESCE(SUM(listenedSeconds), 0) FROM listening_events")
+    fun observeStatsVersion(): kotlinx.coroutines.flow.Flow<Long>
 
     /** How many different recordings were actually listened to in a period. */
     @Query("""

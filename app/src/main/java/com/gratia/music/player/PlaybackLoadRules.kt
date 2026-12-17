@@ -55,14 +55,24 @@ object PlaybackLoadRules {
         // "loading" only when the player intends to produce audio though: a
         // paused track preparing — the restored session's quiet prepare, a
         // seek while paused — must present as paused, not as a network loader.
+        // After an explicit cancellation, ignore lingering pre-stop buffering callbacks.
         Player.STATE_BUFFERING ->
-            if (playWhenReady) PlaybackLoadState.BUFFERING else PlaybackLoadState.PAUSED
+            when {
+                current == PlaybackLoadState.CANCELLED -> null
+                playWhenReady -> PlaybackLoadState.BUFFERING
+                else -> PlaybackLoadState.PAUSED
+            }
 
         // Idle without an error is the player at rest between commands; with
         // one, the error path owns the state. RESOLVING stays: the resolver
         // is still walking, and the player going idle is not its answer.
+        // CANCELLED stays explicitly observable until the next playback request.
         Player.STATE_IDLE ->
-            if (current == PlaybackLoadState.RESOLVING) null else PlaybackLoadState.IDLE
+            if (current == PlaybackLoadState.RESOLVING || current == PlaybackLoadState.CANCELLED) {
+                null
+            } else {
+                PlaybackLoadState.IDLE
+            }
 
         // End-of-track belongs to the queue logic (advance/repeat/stop), not
         // to the load display.
@@ -78,10 +88,9 @@ object PlaybackLoadRules {
         playing: Boolean,
         playWhenReady: Boolean,
     ): PlaybackLoadState? = when {
-        // Audio is actually flowing. RESOLVING is not overwritten: the
-        // resolver owns the state until the player accepts or rejects the
-        // source, and isPlaying alone does not say which track the audio
-        // belongs to.
+        // Audio is actually flowing. RESOLVING is not overwritten: the resolver owns
+        // it until the player accepts or rejects the source, and isPlaying alone
+        // does not say which track the audio belongs to.
         playing -> if (current == PlaybackLoadState.RESOLVING) null else PlaybackLoadState.PLAYING
 
         // Playback stopped. A PLAYING state must always come down with it —
@@ -94,6 +103,7 @@ object PlaybackLoadRules {
         // and has not come back yet.
         !playing && current == PlaybackLoadState.PLAYING -> PlaybackLoadState.PAUSED
         !playing && current == PlaybackLoadState.BUFFERING && !playWhenReady -> PlaybackLoadState.PAUSED
+        !playing && current == PlaybackLoadState.CANCELLED -> null
 
         else -> null
     }

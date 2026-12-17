@@ -99,12 +99,10 @@ class DailyMixQueueTest {
     }
 
     @Test
-    fun `the queue header names the mix, not the library`() {
-        // The context label for a mix session must say Daily Mix. The old
-        // session labelled itself "Home", which told the listener nothing
-        // about which collection they were inside.
-        assertEquals("Daily Mix", PlaybackOrigin.DAILY_MIX.label)
-        assertNotEquals(PlaybackOrigin.HOME, PlaybackOrigin.DAILY_MIX)
+    fun `the queue header names explicit playback context`() {
+        assertEquals("Home", PlaybackOrigin.HOME.label)
+        assertEquals("Playlist", PlaybackOrigin.PLAYLIST.label)
+        assertNotEquals(PlaybackOrigin.HOME, PlaybackOrigin.PLAYLIST)
     }
 
     private fun assertNotEquals(a: Any, b: Any) {
